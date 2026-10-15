@@ -503,6 +503,11 @@ Normalization notes:
 
 - Raw last-name files are country-level.
 
+- Normalization excludes the `ALL OTHER NAMES` aggregate (ignoring case
+  and surrounding whitespace) before calculating surname probabilities.
+  The raw row remains available for source auditing; the remaining actual
+  surnames receive probabilities that sum to one within each cohort.
+
 - Production target `last_names` is state/province-level because the
   current production table includes `country_code` and
   `state_province_code`.

@@ -272,6 +272,36 @@ def test_applies_bias_and_normalizes_by_country_state_cohort(session):
     ]
 
 
+@pytest.mark.parametrize("country_code", ["US", "CA"])
+@pytest.mark.parametrize("aggregate_name", ["ALL OTHER NAMES", " all other names "])
+def test_excludes_aggregate_names_and_renormalizes(session, country_code, aggregate_name):
+    insert_region(session, country_code, "TX" if country_code == "US" else "ON")
+    for last_name, frequency_count in [("Smith", 30), ("Jones", 10), (aggregate_name, 960)]:
+        insert_raw_last_name(
+            session,
+            country_code=country_code,
+            last_name=last_name,
+            frequency_count=frequency_count,
+        )
+
+    result = LastNameNormalizer().normalize(
+        replace_production=True,
+        session=session,
+    )
+
+    assert result.rows_read == 3
+    assert result.rows_loaded == 2
+    assert session.execute(text("SELECT COUNT(*) FROM raw_last_names")).scalar_one() == 3
+    rows = session.query(LastName).order_by(LastName.last_name).all()
+    assert [
+        (row.last_name, row.normalized_probability)
+        for row in rows
+    ] == [
+        ("Jones", Decimal("0.25000000")),
+        ("Smith", Decimal("0.75000000")),
+    ]
+
+
 def test_aggregates_duplicate_raw_last_names_before_bias(session):
     insert_region(session, "CA", "ON")
     insert_raw_last_name(

@@ -68,6 +68,9 @@ class LastNameNormalizer:
                     func.sum(RawLastName.frequency_count).label("frequency_count"),
                     func.min(RawLastName.source_dataset).label("source_dataset"),
                 )
+                .where(
+                    func.upper(func.trim(RawLastName.last_name)) != "ALL OTHER NAMES"
+                )
                 .group_by(
                     RawLastName.country_code,
                     RawLastName.last_name,
