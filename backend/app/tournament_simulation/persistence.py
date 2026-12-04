@@ -193,14 +193,13 @@ def latest_run_summary(
     session: Session,
     *,
     event_id: int,
+    run_type: str | None = None,
 ) -> dict[str, Any] | None:
     """Return a compact latest-result summary for one event."""
-    run = session.execute(
-        select(TournamentSimulationRun)
-        .where(TournamentSimulationRun.event_id == event_id)
-        .order_by(TournamentSimulationRun.id.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    statement = select(TournamentSimulationRun).where(TournamentSimulationRun.event_id == event_id)
+    if run_type is not None:
+        statement = statement.where(TournamentSimulationRun.run_type == run_type)
+    run = session.scalar(statement.order_by(TournamentSimulationRun.id.desc()).limit(1))
     if run is None:
         return None
 
@@ -223,6 +222,8 @@ def latest_run_summary(
         "simulation_run_id": run.id,
         "run_type": run.run_type,
         "status": run.status,
+        "seed": run.seed,
+        "error_message": run.error_message,
         "team_results": [
             {
                 "team_id": row.team_id,

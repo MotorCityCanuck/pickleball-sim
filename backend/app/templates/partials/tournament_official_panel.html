@@ -1,0 +1,87 @@
+{% set official_active = official_run and official_run.status in ('pending', 'running') %}
+{% set official_ready = official_event and official_event.status != 'draft' %}
+<section
+    id="tournament-official-panel"
+    class="panel-section"
+    style="display:grid; gap:12px;"
+    {% if official_active %}
+        hx-get="/control/partials/tournament/simulation?event_id={{ official_event.id }}"
+        hx-trigger="every 2s"
+        hx-select="#tournament-official-panel"
+        hx-target="this"
+        hx-swap="outerHTML"
+    {% endif %}
+>
+    <h3 style="margin:0;">Official tournament</h3>
+    {% if official_event %}
+        <div>{{ official_event.event_name }} | {{ official_event.tournament_date }}</div>
+    {% endif %}
+    {% if official_ready %}
+        <form
+            hx-post="/control/tournaments/{{ official_event.id }}/official/start"
+            hx-target="#tournament-official-panel"
+            hx-swap="outerHTML"
+            hx-confirm="Launch one official tournament realization for {{ official_event.event_name }}?"
+            hx-sync="this:drop"
+            hx-disabled-elt="find button"
+            hx-indicator="#tournament-official-launching"
+        >
+            <fieldset
+                data-tournament-official-controls
+                data-official-active="{{ 'true' if official_active else 'false' }}"
+                {% if official_active or tournament_submission_dirty %}disabled{% endif %}
+                style="display:flex; flex-wrap:wrap; align-items:center; gap:12px; border:0; padding:0;"
+            >
+                <label>
+                    Official seed
+                    <input name="seed" type="number" min="1" step="1" required
+                           value="{{ official_run.seed if official_run and official_run.seed is not none else 1 }}">
+                </label>
+                <button type="submit"
+                        style="border:1px solid #1857c2; background:#1857c2; color:white; border-radius:8px; padding:9px 14px;">
+                    Launch official tournament
+                </button>
+            </fieldset>
+        </form>
+        <span id="tournament-official-launching" class="htmx-indicator" role="status">Submitting official run…</span>
+        <div id="tournament-official-dirty" {% if not tournament_submission_dirty %}hidden{% endif %}>
+            Validate and save the edited submissions before launching.
+        </div>
+    {% else %}
+        <div>Validate and save an event before launching the official tournament.</div>
+    {% endif %}
+
+    {% if official_launch_error %}
+        <div role="alert">{{ official_launch_error }}</div>
+    {% endif %}
+    {% if official_run %}
+        <div role="status">
+            Official run {{ official_run.simulation_run_id }} · {{ official_run.status | capitalize }}
+            {% if official_run.seed is not none %} · Seed {{ official_run.seed }}{% endif %}
+        </div>
+        {% if official_run.error_message %}
+            <div role="alert">{{ official_run.error_message }}</div>
+        {% endif %}
+        {% if official_run.status == 'succeeded' %}
+            <div class="info-card">
+                <h4 style="margin-top:0;">Official division champions</h4>
+                <ul>
+                    {% for division in official_run.division_results %}
+                        <li>Combined {{ division.slot_division.replace('_', ' ') }} · Team {{ division.champion_team_id }}</li>
+                    {% endfor %}
+                </ul>
+            </div>
+            <div class="info-card">
+                <h4 style="margin-top:0;">Overall consulting group standings</h4>
+                <table>
+                    <thead><tr><th scope="col">Rank</th><th scope="col">Group</th><th scope="col">Points</th></tr></thead>
+                    <tbody>
+                        {% for group in official_run.group_results %}
+                            <tr><td>{{ group.final_rank }}</td><td>{{ group.group_name }}</td><td>{{ group.official_score }}</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% endif %}
+    {% endif %}
+</section>

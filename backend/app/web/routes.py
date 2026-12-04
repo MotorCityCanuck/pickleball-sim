@@ -18,7 +18,7 @@ from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, Form, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.background import BackgroundTask
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
@@ -140,6 +140,18 @@ def get_student_dataset_export_service() -> StudentDatasetExportService:
 def get_tournament_service() -> TournamentService:
     """Return the tournament workflow service."""
     return TournamentService()
+
+
+async def _official_start_payload(request: Request) -> tuple[dict[str, Any], bool]:
+    if request.headers.get("content-type", "").startswith("application/x-www-form-urlencoded"):
+        return dict(await request.form()), True
+    try:
+        payload = await request.json() if await request.body() else {}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid official tournament JSON.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Expected an official tournament JSON object.")
+    return payload, False
 
 
 def get_background_job_runner() -> BackgroundJobRunner:
@@ -1298,14 +1310,23 @@ def build_control_panel_router() -> APIRouter:
     @router.post("/control/tournaments/{event_id}/official/start", response_class=JSONResponse)
     def control_panel_tournament_official_start(
         event_id: int,
-        payload: dict[str, Any] = Body(default={}),
+        request: Request,
+        launch: tuple[dict[str, Any], bool] = Depends(_official_start_payload),
         session: Session = Depends(get_session),
         tournament_service: TournamentService = Depends(get_tournament_service),
         background_runner: BackgroundJobRunner = Depends(get_background_job_runner),
-    ) -> JSONResponse:
+    ) -> Response:
+        payload, from_form = launch
+        error = None
         try:
             seed = int(payload.get("seed", 1))
-            if bool(payload.get("background", False)):
+            if from_form:
+                event = session.get(TournamentEvent, event_id)
+                if event is None or event.status == "draft":
+                    raise ValueError("Validate and save this event before starting the official tournament.")
+                if not 1 <= seed <= 2**63 - 1:
+                    raise ValueError("Enter a positive whole-number seed within the supported range.")
+            if from_form or bool(payload.get("background", False)):
                 start = tournament_service.register_official_run(
                     event_id=event_id,
                     seed=seed,
@@ -1323,17 +1344,23 @@ def build_control_panel_router() -> APIRouter:
                     session=session,
                 )
                 session.commit()
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "simulation_run_id": start.simulation_run.id,
-                    "job_status_id": start.job_status.id,
-                    "status": start.simulation_run.status,
-                }
-            )
+            if not from_form:
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "simulation_run_id": start.simulation_run.id,
+                        "job_status_id": start.job_status.id,
+                        "status": start.simulation_run.status,
+                    }
+                )
         except Exception as exc:
             session.rollback()
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            if not from_form:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            error = str(exc)
+        context = _official_tournament_panel_context(session, event_id=event_id)
+        context["official_launch_error"] = error
+        return templates.TemplateResponse(request, "partials/tournament_official_panel.html", context)
 
     @router.get("/control/tournaments/{event_id}/summary", response_class=JSONResponse)
     def control_panel_tournament_summary(
@@ -3026,6 +3053,9 @@ def _build_tournament_template_context(
         "tournament_monte_carlo_error": None,
         "saved_tournament_event_id": None,
         "tournament_submission_dirty": False,
+        **_official_tournament_panel_context(
+            session, event_id=event_summary["event_id"] if event_summary else None,
+        ),
     }
 
 
@@ -3314,12 +3344,34 @@ def _latest_tournament_event_summary(
     }
 
 
+def _official_tournament_panel_context(
+    session: Session, *, event_id: int | None,
+) -> dict[str, Any]:
+    event = session.get(TournamentEvent, event_id) if event_id is not None else None
+    run = (
+        TournamentService().latest_summary(event_id=event.id, session=session, run_type="official")
+        if event is not None else None
+    )
+    if run is not None and run["status"] == "succeeded":
+        group_names = dict(session.execute(
+            select(TournamentStudentGroup.id, TournamentStudentGroup.group_name)
+            .where(TournamentStudentGroup.event_id == event.id)
+        ).all())
+        for group in run["group_results"]:
+            group["group_name"] = group_names[group["student_group_id"]]
+        run["group_results"].sort(key=lambda group: group["final_rank"])
+        run["division_results"].sort(key=lambda division: division["slot_division"])
+    return {"official_event": event, "official_run": run}
+
+
 def _tournament_results_summary(
     session: Session,
     *,
     event_id: int,
 ) -> dict[str, Any] | None:
-    summary = TournamentService().latest_summary(event_id=event_id, session=session)
+    summary = TournamentService().latest_summary(
+        event_id=event_id, session=session, run_type="monte_carlo",
+    )
     if summary is None or summary["status"] != "succeeded":
         return None
 

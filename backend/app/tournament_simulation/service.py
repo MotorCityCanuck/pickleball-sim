@@ -229,12 +229,13 @@ class TournamentService:
         *,
         event_id: int,
         session: Session | None = None,
+        run_type: str | None = None,
     ) -> dict[str, Any] | None:
         """Fetch compact latest summary for one event."""
         if session is not None:
-            return latest_run_summary(session, event_id=event_id)
+            return latest_run_summary(session, event_id=event_id, run_type=run_type)
         with session_scope() as active_session:
-            return latest_run_summary(active_session, event_id=event_id)
+            return latest_run_summary(active_session, event_id=event_id, run_type=run_type)
 
     def official_match_detail(
         self,
@@ -379,7 +380,22 @@ class TournamentService:
         iterations: int,
         session: Session,
     ) -> TournamentRunStart:
-        event = _event_or_raise(session, event_id)
+        if run_type == "official":
+            # Serialize official registration for the event across requests.
+            event = session.get(TournamentEvent, event_id, with_for_update=True)
+            if event is None:
+                raise ValueError(f"Tournament event {event_id} does not exist")
+            active_run_id = session.scalar(
+                select(TournamentSimulationRun.id).where(
+                    TournamentSimulationRun.event_id == event_id,
+                    TournamentSimulationRun.run_type == "official",
+                    TournamentSimulationRun.status.in_(("pending", "running")),
+                ).limit(1)
+            )
+            if active_run_id is not None:
+                raise ValueError(f"Official run {active_run_id} is already in progress.")
+        else:
+            event = _event_or_raise(session, event_id)
         if iterations < 1:
             raise ValueError("iterations must be at least 1")
         job_status = JobStatus(

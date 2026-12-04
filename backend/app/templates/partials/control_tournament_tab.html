@@ -266,6 +266,14 @@
                 }
 
                 function setSimulationLockState(isLocked) {
+                    const officialControls = document.querySelector("[data-tournament-official-controls]");
+                    const officialDirty = document.getElementById("tournament-official-dirty");
+                    if (officialControls) {
+                        officialControls.disabled = isLocked || officialControls.dataset.officialActive === "true";
+                    }
+                    if (officialDirty) {
+                        officialDirty.hidden = !isLocked;
+                    }
                     const simulationPanel = document.getElementById("tournament-monte-carlo-panel");
                     const simulationBadge = document.getElementById("tournament-monte-carlo-badge");
                     const simulationControls = document.querySelectorAll("[data-tournament-monte-carlo-control='true']");
@@ -331,6 +339,7 @@
                     if (
                         !target.closest("[data-tournament-team-id]") &&
                         !target.closest("[data-tournament-group-name]") &&
+                        !target.matches('[name="event_name"], [name="tournament_date"]') &&
                         target.id !== "tournament-group-count"
                     ) {
                         return;
@@ -389,7 +398,7 @@
                     if (!(event.target instanceof HTMLElement)) {
                         return;
                     }
-                    if (event.target.id !== "tournament-simulation-panels") {
+                    if (!["tournament-simulation-panels", "tournament-official-panel"].includes(event.target.id)) {
                         return;
                     }
                     const refreshedBadge = document.getElementById("tournament-monte-carlo-badge");

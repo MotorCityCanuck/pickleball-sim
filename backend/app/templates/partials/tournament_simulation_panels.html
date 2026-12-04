@@ -152,6 +152,8 @@
         {% endif %}
     </section>
 
+    {% include "partials/tournament_official_panel.html" %}
+
     <section
         id="tournament-results-panel"
         class="panel-section {% if tournament_results_summary and not results_stale %}state-card-ready{% else %}state-card-blocked{% endif %}"
@@ -166,7 +168,7 @@
         <div style="display:flex; justify-content:space-between; gap:12px; align-items:flex-start;">
             <div>
                 <div style="font-size:12px; color:#5a6477; text-transform:uppercase;">Results</div>
-                <div style="margin-top:6px; font-size:18px;">Tournament summary</div>
+                <div style="margin-top:6px; font-size:18px;">Monte Carlo summary</div>
                 {% if tournament_results_summary and not results_stale %}
                     <div style="margin-top:6px; color:#5a6477;">
                         Run {{ tournament_results_summary.simulation_run_id }} | {{ tournament_results_summary.run_type.replace('_', ' ') }}

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine, select, func
 from sqlalchemy.orm import sessionmaker
+from starlette.requests import Request
 
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -271,6 +272,62 @@ def test_official_run_persists_match_and_game_results(session):
     assert detail["match_number"] == 1
     assert detail["slot_country_code"] == "ALL"
     assert len(detail["games"]) == 3
+
+
+def test_official_launch_form_shows_status_and_independent_results(session):
+    _seed_two_valid_teams(session)
+    service = TournamentService()
+    event_id = _create_event(service, session).event.id
+    service.validate_event(event_id=event_id, session=session)
+    start = next(
+        route.endpoint for route in tournament_routes.build_control_panel_router().routes
+        if route.path == "/control/tournaments/{event_id}/official/start"
+    )
+    template = tournament_routes.get_templates().get_template("partials/tournament_official_panel.html")
+    ready = template.render(tournament_routes._official_tournament_panel_context(session, event_id=event_id))
+    assert f'hx-post="/control/tournaments/{event_id}/official/start"' in ready
+    assert "hx-confirm=" in ready
+    assert 'name="seed"' in ready
+
+    queued = []
+    background_runner = SimpleNamespace(submit=lambda fn, **kwargs: queued.append(kwargs))
+    request = Request({"type": "http", "method": "POST", "path": f"/control/tournaments/{event_id}/official/start"})
+    launch = dict(
+        event_id=event_id, request=request, launch=({"seed": "23"}, True),
+        session=session, tournament_service=service, background_runner=background_runner,
+    )
+    pending = start(**launch).body.decode()
+    assert "Pending" in pending and "every 2s" in pending
+    assert 'data-official-active="true"' in pending and "disabled" in pending
+
+    duplicate = start(**launch).body.decode()
+    assert "already in progress" in duplicate
+    assert len(queued) == 1
+    run_id = queued[0]["simulation_run_id"]
+    service._execute_run(simulation_run_id=run_id, session=session)
+    session.commit()
+    service.run_monte_carlo(event_id=event_id, iterations=1, seed=1, session=session)
+
+    official = template.render(tournament_routes._official_tournament_panel_context(session, event_id=event_id))
+    assert f"Official run {run_id} · Succeeded" in official
+    assert "Seed 23" in official
+    assert "Official division champions" in official
+    assert "Overall consulting group standings" in official
+    assert "Group 1" in official and "Group 2" in official
+    assert "every 2s" not in official
+
+
+@pytest.mark.parametrize("status", ("pending", "running"))
+def test_official_run_blocks_duplicate_registration(session, status):
+    _seed_two_valid_teams(session)
+    service = TournamentService()
+    event_id = _create_event(service, session).event.id
+    run = service.register_official_run(event_id=event_id, seed=1, session=session).simulation_run
+    run.status = status
+    session.commit()
+
+    with pytest.raises(ValueError, match="already in progress"):
+        service.register_official_run(event_id=event_id, seed=2, session=session)
 
 
 @pytest.mark.parametrize(
