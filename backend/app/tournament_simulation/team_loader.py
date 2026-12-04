@@ -1,9 +1,10 @@
 """Load and validate student-submitted tournament teams."""
 from __future__ import annotations
 
+from calendar import monthrange
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy import func, or_, select
@@ -85,6 +86,12 @@ class _ValidationContext:
     ratings_by_player_id: dict[int, Decimal]
     club_memberships_by_player_id: dict[int, tuple[tuple[int, bool], ...]]
     activity_counts_by_pair: dict[tuple[int, int], tuple[int, int, int]]
+
+
+def source_month_boundary(source_month: date) -> date:
+    """Return the first day after the completed source month."""
+    last_day = monthrange(source_month.year, source_month.month)[1]
+    return source_month.replace(day=last_day) + timedelta(days=1)
 
 
 def latest_completed_source_batch(
@@ -265,6 +272,7 @@ def _build_validation_context(
         for roster_rows in roster_rows_by_team_id.values()
         if len(roster_rows) == 2
     }
+    historical_cutoff = min(source_month_boundary(source_batch.batch_month), tournament_date)
     return _ValidationContext(
         source_batch=source_batch,
         tournament_date=tournament_date,
@@ -279,6 +287,7 @@ def _build_validation_context(
             session,
             player_ids=player_ids,
             source_batch=source_batch,
+            historical_cutoff=historical_cutoff,
         ),
         club_memberships_by_player_id=_club_memberships_by_player(
             session,
@@ -289,6 +298,7 @@ def _build_validation_context(
             session,
             player_pairs=player_pairs,
             source_batch=source_batch,
+            historical_cutoff=historical_cutoff,
         ),
     )
 
@@ -558,6 +568,7 @@ def _latest_ratings_by_player(
     *,
     player_ids: set[int],
     source_batch: MonthlyBatch,
+    historical_cutoff: date,
 ) -> dict[int, Decimal]:
     if not player_ids:
         return {}
@@ -570,7 +581,7 @@ def _latest_ratings_by_player(
             PlayerRatingHistory.player_id.in_(player_ids),
             MonthlyBatch.generation_run_id == source_batch.generation_run_id,
             MonthlyBatch.batch_sequence <= source_batch.batch_sequence,
-            PlayerRatingHistory.rating_date <= source_batch.batch_month,
+            PlayerRatingHistory.rating_date < historical_cutoff,
         )
         .order_by(
             PlayerRatingHistory.player_id,
@@ -630,6 +641,7 @@ def _team_activity_counts_by_pair(
     *,
     player_pairs: set[tuple[int, int]],
     source_batch: MonthlyBatch,
+    historical_cutoff: date,
 ) -> dict[tuple[int, int], tuple[int, int, int]]:
     if not player_pairs:
         return {}
@@ -650,7 +662,7 @@ def _team_activity_counts_by_pair(
         .where(
             MonthlyBatch.generation_run_id == source_batch.generation_run_id,
             MonthlyBatch.batch_sequence <= source_batch.batch_sequence,
-            Match.match_date < source_batch.batch_month,
+            Match.match_date < historical_cutoff,
             MatchTeamPlayer.player_id.in_(set(player_ids)),
         )
     ):

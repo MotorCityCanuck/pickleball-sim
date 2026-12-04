@@ -193,6 +193,83 @@ def test_validation_rejects_missing_rating(session):
     ]
 
 
+@pytest.mark.parametrize(
+    ("tournament_date", "average_rating", "matches", "games"),
+    [
+        (date(2026, 1, 1), "1760", 3, 4),
+        (date(2026, 2, 1), "1760", 3, 4),
+        (date(2025, 12, 15), "1650", 1, 1),
+    ],
+)
+def test_tournament_roster_uses_exclusive_historical_snapshot(
+    session, tournament_date, average_rating, matches, games
+):
+    _seed_valid_team(session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700")))
+    _seed_snapshot_history(session)
+    result = load_validated_tournament_input(
+        session,
+        submissions=(
+            TeamSubmission(
+                group_id=1,
+                slot=PortfolioSlot(country_code="US", division="mens_doubles"),
+                team_id=10,
+            ),
+        ),
+        source_batch_id=3,
+        tournament_date=tournament_date,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.average_rating == Decimal(average_rating)
+    assert entry.team_total_prior_matches == matches
+    assert entry.recent_pair_counts == {(101, 102): matches}
+    assert entry.recent_game_count == games
+
+
+def _seed_snapshot_history(session):
+    session.add(_generation_run(2))
+    session.add_all([
+        _batch(3, run_id=1, month=date(2025, 12, 1), sequence=3),
+        _batch(4, run_id=1, month=date(2026, 1, 1), sequence=4),
+        _batch(5, run_id=2, month=date(2025, 12, 1), sequence=3),
+    ])
+    # The later-batch and other-run records have eligible dates but ineligible lineage.
+    rows = (
+        (date(2025, 11, 30), 2, "1600", 1),
+        (date(2025, 12, 15), 3, "1790", 1),
+        (date(2025, 12, 31), 3, "1820", 2),
+        (date(2026, 1, 1), 3, "1900", 1),
+        (date(2026, 1, 2), 3, "1910", 1),
+        (date(2025, 12, 31), 4, "1920", 1),
+        (date(2025, 12, 31), 5, "1930", 1),
+    )
+    for row_id, (record_date, batch_id, rating, game_count) in enumerate(rows, start=1):
+        session.add(PlayerRatingHistory(
+            id=row_id, player_id=101, rating_date=record_date, rating_type="doubles",
+            rating_value=Decimal(rating), batch_id=batch_id,
+        ))
+        _add_snapshot_match(session, row_id, record_date, batch_id, game_count)
+    session.commit()
+
+
+def _add_snapshot_match(session, match_id, match_date, batch_id, game_count):
+    session.add(Match(id=match_id, match_date=match_date, batch_id=batch_id, match_type="league"))
+    session.add(MatchTeam(
+        id=match_id, match_id=match_id, team_number=1, team_score=11, source_team_id=10,
+    ))
+    for position, player_id in enumerate((101, 102), start=1):
+        session.add(MatchTeamPlayer(
+            id=match_id * 10 + position, match_team_id=match_id, player_id=player_id,
+            player_position=position,
+        ))
+    for number in range(1, game_count + 1):
+        session.add(MatchGame(
+            id=match_id * 10 + number, match_id=match_id, game_number=number,
+            team_one_score=11, team_two_score=5, winning_team_number=1, target_score=11, win_by=2,
+        ))
+
+
 def test_lifecycle_events_prefer_reactivation_over_legacy_status(session):
     _seed_valid_team(
         session,

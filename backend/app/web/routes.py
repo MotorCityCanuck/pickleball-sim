@@ -69,6 +69,7 @@ from app.tournament_simulation import (
     load_validated_tournament_input,
     validate_tournament_submission,
 )
+from app.tournament_simulation.team_loader import source_month_boundary
 
 from .control_panel_queries import (
     ConfigEditorState,
@@ -3031,7 +3032,7 @@ def _default_tournament_form_state(
     if snapshot.generation_run_summary is not None:
         event_name = f"{snapshot.generation_run_summary.generation_name} Tournament"
     source_month = getattr(source_batch, "batch_month", None)
-    tournament_date = source_month.isoformat() if source_month is not None else ""
+    tournament_date = source_month_boundary(source_month).isoformat() if source_month is not None else ""
     return {
         "event_name": event_name,
         "tournament_date": tournament_date,

@@ -3,6 +3,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, select, func
@@ -15,6 +16,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.models import (  # noqa: E402
     JobStatus,
+    MonthlyBatch,
     TournamentDivisionResult,
     TournamentGroupResult,
     TournamentOfficialGame,
@@ -35,7 +37,8 @@ from app.tournament_simulation.monte_carlo import (  # noqa: E402
     MonteCarloTeamAggregate,
 )
 import app.tournament_simulation.service as service_module  # noqa: E402
-from test_tournament_team_loader import _schema_ddls, _seed_valid_team  # noqa: E402
+from test_tournament_team_loader import _schema_ddls, _seed_snapshot_history, _seed_valid_team  # noqa: E402
+from app.web.routes import _latest_tournament_form_state  # noqa: E402
 
 
 @pytest.fixture()
@@ -68,6 +71,53 @@ def test_service_creates_event_and_validates_persisted_submissions(session):
     assert session.scalar(select(func.count()).select_from(TournamentSubmission)) == 2
     statuses = session.execute(select(TournamentSubmission.validation_status)).all()
     assert {status for (status,) in statuses} == {"valid"}
+
+
+def test_tournament_form_retains_saved_date(session):
+    _seed_two_valid_teams(session)
+    creation = _create_event(TournamentService(), session)
+
+    state = _latest_tournament_form_state(
+        session,
+        snapshot=SimpleNamespace(generation_run_summary=None),
+        source_batch=session.get(MonthlyBatch, 2),
+        event_id=creation.event.id,
+    )
+
+    assert state["tournament_date"] == "2025-03-15"
+
+
+@pytest.mark.parametrize("mode", ("monte_carlo", "official"))
+def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mode):
+    _seed_two_valid_teams(session)
+    _seed_snapshot_history(session)
+    service = TournamentService()
+    creation = _create_event(
+        service, session, source_batch_id=3, tournament_date=date(2026, 1, 1)
+    )
+    load = service_module.load_validated_tournament_input
+    loaded_entries = []
+
+    def capture_snapshot(*args, **kwargs):
+        snapshot = load(*args, **kwargs)
+        loaded_entries.extend(snapshot.divisions[0].entries)
+        return snapshot
+
+    monkeypatch.setattr(service_module, "load_validated_tournament_input", capture_snapshot)
+    if mode == "monte_carlo":
+        start = service.run_monte_carlo(
+            event_id=creation.event.id, iterations=1, seed=22, session=session,
+        )
+    else:
+        start = service.run_official(event_id=creation.event.id, seed=22, session=session)
+
+    assert start.simulation_run.status == "succeeded"
+    american_entry, canadian_entry = loaded_entries
+    assert american_entry.average_rating == Decimal("1760")
+    assert american_entry.team_total_prior_matches == 3
+    assert american_entry.recent_game_count == 4
+    assert canadian_entry.average_rating == Decimal("1525")
+    assert canadian_entry.team_total_prior_matches == 0
 
 
 def test_monte_carlo_run_persists_aggregate_results_and_summary(session):
@@ -262,11 +312,17 @@ def _seed_two_valid_teams(session) -> None:
     )
 
 
-def _create_event(service: TournamentService, session):
+def _create_event(
+    service: TournamentService,
+    session,
+    *,
+    source_batch_id: int = 2,
+    tournament_date: date = date(2025, 3, 15),
+):
     return service.create_event(
         event_name="Class Tournament",
-        source_batch_id=2,
-        tournament_date=date(2025, 3, 15),
+        source_batch_id=source_batch_id,
+        tournament_date=tournament_date,
         student_groups=(
             StudentGroup(id=1, name="Group 1"),
             StudentGroup(id=2, name="Group 2"),

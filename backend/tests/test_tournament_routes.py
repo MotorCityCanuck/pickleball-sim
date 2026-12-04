@@ -1,7 +1,11 @@
 """Route registration tests for tournament API endpoints."""
 from pathlib import Path
+from datetime import date
 import json
 import sys
+from types import SimpleNamespace
+
+import pytest
 
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -13,6 +17,7 @@ from app.web.routes import (  # noqa: E402
     TOURNAMENT_MIN_GROUP_COUNT,
     TOURNAMENT_GROUP_COUNT,
     TOURNAMENT_PORTFOLIO_SLOTS,
+    _default_tournament_form_state,
     _tournament_form_payload_objects,
     _tournament_form_state_from_json,
     _normalize_tournament_group_count,
@@ -20,6 +25,25 @@ from app.web.routes import (  # noqa: E402
     _team_submissions_from_payload,
     build_control_panel_router,
 )
+
+
+@pytest.mark.parametrize(
+    ("source_month", "recommended"),
+    [
+        (date(2025, 10, 1), "2025-11-01"),
+        (date(2025, 11, 1), "2025-12-01"),
+        (date(2025, 12, 1), "2026-01-01"),
+        (date(2027, 2, 1), "2027-03-01"),
+        (date(2028, 2, 29), "2028-03-01"),
+    ],
+)
+def test_tournament_form_recommends_first_day_after_source_month(source_month, recommended):
+    state = _default_tournament_form_state(
+        SimpleNamespace(generation_run_summary=None),
+        source_batch=SimpleNamespace(batch_month=source_month),
+    )
+
+    assert state["tournament_date"] == recommended
 
 
 def test_tournament_api_routes_are_registered():
@@ -83,6 +107,7 @@ def test_tournament_form_payload_builds_required_group_slot_submissions():
     groups, submissions = _tournament_form_payload_objects(state)
 
     assert len(groups) == 3
+    assert state["tournament_date"] == "2025-03-15"
     assert groups[0].name == "Alpha"
     assert len(submissions) == 18
     assert submissions[0].slot.country_code == "CA"
