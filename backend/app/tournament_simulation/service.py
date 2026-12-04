@@ -482,6 +482,7 @@ class TournamentService:
                     session,
                     simulation_run=simulation_run,
                     division_results=division_results,
+                    team_slots=_team_slots(validation),
                     group_scores=group_scores,
                     group_db_id_by_input_id=group_db_id_by_input_id,
                 )

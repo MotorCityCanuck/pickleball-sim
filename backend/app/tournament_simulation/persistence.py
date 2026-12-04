@@ -78,10 +78,22 @@ def replace_official_results(
     *,
     simulation_run: TournamentSimulationRun,
     division_results: tuple[DivisionResult, ...],
+    team_slots: dict[int, tuple[str, str]],
     group_scores: tuple[StudentGroupScore, ...],
     group_db_id_by_input_id: dict[int, int],
 ) -> None:
     """Persist official division, team, group, match, and game outputs."""
+    for division_result in division_results:
+        for standing in division_result.standings:
+            team_slot = team_slots.get(standing.team_id)
+            country_code = None if team_slot is None else team_slot[0]
+            if not country_code:
+                raise ValueError(f"Missing verified country for team {standing.team_id}")
+            if country_code not in ("US", "CA"):
+                raise ValueError(
+                    f"Invalid verified country {country_code!r} for team {standing.team_id}"
+                )
+
     _delete_official_results(session, simulation_run_id=simulation_run.id)
     match_number = 1
     for division_result in division_results:
@@ -114,7 +126,7 @@ def replace_official_results(
             session.add(
                 TournamentTeamResult(
                     simulation_run_id=simulation_run.id,
-                    slot_country_code=division_result.slot.country_code,
+                    slot_country_code=team_slots[standing.team_id][0],
                     slot_division=division_result.slot.division,
                     team_id=standing.team_id,
                     final_rank=standing.rank,

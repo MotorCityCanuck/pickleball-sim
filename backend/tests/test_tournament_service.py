@@ -86,6 +86,10 @@ def test_monte_carlo_run_persists_aggregate_results_and_summary(session):
     assert start.simulation_run.status == "succeeded"
     assert start.job_status.status == "succeeded"
     assert session.scalar(select(func.count()).select_from(TournamentTeamResult)) == 2
+    assert {row["team_id"]: row["slot_country_code"] for row in summary["team_results"]} == {
+        10: "US",
+        20: "CA",
+    }
     assert session.scalar(select(func.count()).select_from(TournamentGroupResult)) == 2
     assert session.scalar(select(func.count()).select_from(TournamentDivisionResult)) == 1
     assert summary["simulation_run_id"] == start.simulation_run.id
@@ -110,12 +114,42 @@ def test_official_run_persists_match_and_game_results(session):
     )
 
     assert start.simulation_run.status == "succeeded"
+    team_countries = session.execute(
+        select(TournamentTeamResult.team_id, TournamentTeamResult.slot_country_code)
+    ).all()
+    assert dict(team_countries) == {10: "US", 20: "CA"}
+    division = session.execute(select(TournamentDivisionResult)).scalar_one()
+    assert (division.slot_country_code, division.unique_team_count) == ("ALL", 2)
     assert official_match.simulation_run_id == start.simulation_run.id
     assert official_match.slot_country_code == "ALL"
     assert session.scalar(select(func.count()).select_from(TournamentOfficialGame)) == 3
     assert detail["match_number"] == 1
     assert detail["slot_country_code"] == "ALL"
     assert len(detail["games"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("team_slots", "message"),
+    [
+        ({10: ("US", "mens_doubles")}, "Missing verified country for team 20"),
+        (
+            {10: ("US", "mens_doubles"), 20: ("ALL", "mens_doubles")},
+            "Invalid verified country 'ALL' for team 20",
+        ),
+    ],
+    ids=("missing-country", "invalid-country"),
+)
+def test_official_run_rejects_unverified_team_country(session, monkeypatch, team_slots, message):
+    _seed_two_valid_teams(session)
+    service = TournamentService()
+    creation = _create_event(service, session)
+    monkeypatch.setattr(service_module, "_team_slots", lambda validation: team_slots)
+
+    with pytest.raises(ValueError, match=message):
+        service.run_official(event_id=creation.event.id, seed=22, session=session)
+
+    assert session.scalar(select(func.count()).select_from(TournamentTeamResult)) == 0
+    assert session.scalar(select(func.count()).select_from(TournamentDivisionResult)) == 0
 
 
 def test_register_run_creates_pending_job_for_background_execution(session):
@@ -329,7 +363,7 @@ def _service_schema_ddls() -> tuple[str, ...]:
         CREATE TABLE tournament_team_results (
             id integer primary key autoincrement,
             simulation_run_id bigint not null,
-            slot_country_code varchar(2) not null,
+            slot_country_code varchar(3) not null check (slot_country_code in ('US', 'CA')),
             slot_division varchar(50) not null,
             team_id bigint not null,
             championship_probability numeric(8, 5),
