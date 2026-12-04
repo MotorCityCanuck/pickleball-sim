@@ -1,6 +1,7 @@
 """Tests for tournament service persistence workflows."""
 from datetime import date
 from decimal import Decimal
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from app.models import (  # noqa: E402
     JobStatus,
     MonthlyBatch,
     TournamentDivisionResult,
+    TournamentEvent,
     TournamentGroupResult,
     TournamentOfficialGame,
     TournamentOfficialMatch,
@@ -37,6 +39,8 @@ from app.tournament_simulation.monte_carlo import (  # noqa: E402
     MonteCarloTeamAggregate,
 )
 import app.tournament_simulation.service as service_module  # noqa: E402
+import app.tournament_simulation.round_robin_simulator as round_robin_simulator  # noqa: E402
+import app.web.routes as tournament_routes  # noqa: E402
 from test_tournament_team_loader import _schema_ddls, _seed_snapshot_history, _seed_valid_team  # noqa: E402
 from app.web.routes import _latest_tournament_form_state  # noqa: E402
 
@@ -85,6 +89,97 @@ def test_tournament_form_retains_saved_date(session):
     )
 
     assert state["tournament_date"] == "2025-03-15"
+
+
+def test_tournament_form_saves_current_configuration_as_a_snapshot(session, monkeypatch):
+    _seed_two_valid_teams(session)
+    for team_id, country, division in (
+        (30, "US", "womens_doubles"), (40, "CA", "womens_doubles"),
+        (50, "US", "mixed_doubles"), (60, "CA", "mixed_doubles"),
+    ):
+        _seed_valid_team(
+            session, team_id=team_id, player_ids=(team_id * 10 + 1, team_id * 10 + 2),
+            ratings=(Decimal("1500"), Decimal("1600")), country_code=country, team_type=division,
+        )
+    slots = {
+        ("US", "mens_doubles"): 10, ("CA", "mens_doubles"): 20,
+        ("US", "womens_doubles"): 30, ("CA", "womens_doubles"): 40,
+        ("US", "mixed_doubles"): 50, ("CA", "mixed_doubles"): 60,
+    }
+    form = json.dumps({
+        "group_count": 2,
+        "team_ids": {
+            f"group_{group}_{country}_{division}": team_id
+            for group in (1, 2)
+            for (country, division), team_id in slots.items()
+        },
+    })
+    selected = SimpleNamespace(config_payload=_event_settings(enabled=False))
+    lifecycle = SimpleNamespace(load_current_valid_version=lambda session: selected)
+    snapshot = SimpleNamespace(generation_run_summary=SimpleNamespace(generation_run_id=1))
+    queries = SimpleNamespace(get_control_panel_snapshot=lambda session: snapshot)
+    templates = SimpleNamespace(TemplateResponse=lambda request, name, context: context)
+    monkeypatch.setattr(tournament_routes, "get_templates", lambda: templates)
+    save = next(
+        route.endpoint for route in tournament_routes.build_control_panel_router().routes
+        if route.path == "/control/tournaments/submissions/save"
+    )
+
+    for enabled in (False, True):
+        selected.config_payload = _event_settings(enabled=enabled)
+        context = save(
+            request=None, event_name=f"Class Tournament {enabled}", tournament_date="2025-03-15",
+            tournament_payload_json=form, session=session, queries=queries,
+            tournament_service=TournamentService(), lifecycle=lifecycle,
+        )
+        assert context["saved_tournament_event_id"], context["tournament_save_error"]
+
+    events = session.scalars(select(TournamentEvent).order_by(TournamentEvent.id)).all()
+    assert [event.config_snapshot for event in events] == [
+        _event_settings(enabled=False), _event_settings(enabled=True),
+    ]
+
+
+@pytest.mark.parametrize("mode", ("monte_carlo", "official"))
+@pytest.mark.parametrize("enabled", (False, True))
+def test_tournament_execution_applies_saved_configuration(session, monkeypatch, mode, enabled):
+    _seed_two_valid_teams(session)
+    service = TournamentService()
+    settings = _event_settings(enabled=enabled)
+    creation = _create_event(service, session, config_snapshot=settings)
+    session.commit()
+    simulate = round_robin_simulator.simulate_tournament_match
+    matches = []
+
+    def capture_match(*args, **kwargs):
+        match = simulate(*args, **kwargs)
+        assert kwargs["config"].game_config.win_by_two_rule_enabled is False
+        matches.append(match)
+        return match
+
+    monkeypatch.setattr(round_robin_simulator, "simulate_tournament_match", capture_match)
+    run = getattr(service, f"run_{mode}")
+    options = {"iterations": 1} if mode == "monte_carlo" else {}
+    start = run(event_id=creation.event.id, seed=22, session=session, **options)
+
+    assert start.simulation_run.status == "succeeded"
+    assert start.simulation_run.config_snapshot == settings
+    match, = matches
+    assert match.probability.applied_hidden_bias is enabled
+    if not enabled:
+        assert match.probability.final_probability == match.probability.visible_probability
+    assert [game.target_score for game in match.games.games] == [15] * 5
+
+
+def _event_settings(*, enabled: bool) -> dict:
+    return {
+        "games_and_scores": {
+            "game_target_score": 15,
+            "games_per_match": {"tournament": 5},
+            "win_by_two_rule_enabled": False,
+        },
+        "hidden_performance_bias": {"enabled": enabled},
+    }
 
 
 @pytest.mark.parametrize("mode", ("monte_carlo", "official"))
@@ -318,11 +413,13 @@ def _create_event(
     *,
     source_batch_id: int = 2,
     tournament_date: date = date(2025, 3, 15),
+    config_snapshot: dict | None = None,
 ):
     return service.create_event(
         event_name="Class Tournament",
         source_batch_id=source_batch_id,
         tournament_date=tournament_date,
+        config_snapshot=config_snapshot,
         student_groups=(
             StudentGroup(id=1, name="Group 1"),
             StudentGroup(id=2, name="Group 2"),

@@ -593,6 +593,7 @@ def build_control_panel_router() -> APIRouter:
         session: Session = Depends(get_session),
         queries: ControlPanelQueries = Depends(get_control_panel_queries),
         tournament_service: TournamentService = Depends(get_tournament_service),
+        lifecycle: ConfigurationLifecycleService = Depends(get_configuration_lifecycle),
     ) -> HTMLResponse:
         snapshot = queries.get_control_panel_snapshot(session)
         context = _build_tournament_template_context(
@@ -648,6 +649,7 @@ def build_control_panel_router() -> APIRouter:
                 student_groups=student_groups,
                 submissions=submissions,
                 generation_run_id=snapshot.generation_run_summary.generation_run_id,
+                config_snapshot=lifecycle.load_current_valid_version(session).config_payload,
                 validation=validation,
                 session=session,
             )
@@ -1192,8 +1194,12 @@ def build_control_panel_router() -> APIRouter:
         payload: dict[str, Any] = Body(...),
         session: Session = Depends(get_session),
         tournament_service: TournamentService = Depends(get_tournament_service),
+        lifecycle: ConfigurationLifecycleService = Depends(get_configuration_lifecycle),
     ) -> JSONResponse:
         try:
+            config_snapshot = payload.get("config_snapshot")
+            if config_snapshot is None:
+                config_snapshot = lifecycle.load_current_valid_version(session).config_payload
             creation = tournament_service.create_event(
                 event_name=str(payload.get("event_name") or "Tournament Event"),
                 source_batch_id=int(payload["source_batch_id"]),
@@ -1205,7 +1211,7 @@ def build_control_panel_router() -> APIRouter:
                     if payload.get("generation_run_id") is not None
                     else None
                 ),
-                config_snapshot=payload.get("config_snapshot"),
+                config_snapshot=config_snapshot,
                 session=session,
             )
             session.commit()
