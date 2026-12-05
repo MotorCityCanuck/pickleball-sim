@@ -1,14 +1,13 @@
 {% set official_active = official_run and official_run.status in ('pending', 'running') %}
-{% set official_ready = official_event and official_event.status != 'draft' %}
+{% set official_ready = tournament_saved_ready %}
 <section
     id="tournament-official-panel"
     class="panel-section"
     style="display:grid; gap:12px;"
-    {% if official_active %}
+    {% if official_refresh_results %}
         hx-get="/control/partials/tournament/simulation?event_id={{ official_event.id }}"
-        hx-trigger="every 2s"
-        hx-select="#tournament-official-panel"
-        hx-target="this"
+        hx-trigger="load"
+        hx-target="#tournament-simulation-panels"
         hx-swap="outerHTML"
     {% endif %}
 >
@@ -43,9 +42,9 @@
                 </button>
             </fieldset>
         </form>
-        <span id="tournament-official-launching" class="htmx-indicator" role="status">Submitting official run…</span>
+        <span id="tournament-official-launching" class="tournament-request-feedback" role="status">Submitting official run…</span>
         <div id="tournament-official-dirty" {% if not tournament_submission_dirty %}hidden{% endif %}>
-            Validate and save the edited submissions before launching.
+            Validate and save your edits before launching.
         </div>
     {% else %}
         <div>Validate and save an event before launching the official tournament.</div>
@@ -61,27 +60,6 @@
         </div>
         {% if official_run.error_message %}
             <div role="alert">{{ official_run.error_message }}</div>
-        {% endif %}
-        {% if official_run.status == 'succeeded' %}
-            <div class="info-card">
-                <h4 style="margin-top:0;">Official division champions</h4>
-                <ul>
-                    {% for division in official_run.division_results %}
-                        <li>Combined {{ division.slot_division.replace('_', ' ') }} · Team {{ division.champion_team_id }}</li>
-                    {% endfor %}
-                </ul>
-            </div>
-            <div class="info-card">
-                <h4 style="margin-top:0;">Overall consulting group standings</h4>
-                <table>
-                    <thead><tr><th scope="col">Rank</th><th scope="col">Group</th><th scope="col">Points</th></tr></thead>
-                    <tbody>
-                        {% for group in official_run.group_results %}
-                            <tr><td>{{ group.final_rank }}</td><td>{{ group.group_name }}</td><td>{{ group.official_score }}</td></tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
-            </div>
         {% endif %}
     {% endif %}
 </section>

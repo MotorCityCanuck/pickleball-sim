@@ -80,6 +80,7 @@ from .control_panel_queries import (
     split_payload_sections,
 )
 from .job_recovery import clear_stalled_job, dismiss_failed_job
+from .tournament_results import division_order, official_results
 
 
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
@@ -547,6 +548,7 @@ def build_control_panel_router() -> APIRouter:
             form_data = await request.form()
             field_value = str(form_data.get(field_key) or "").strip()
         issues: tuple[object, ...] = ()
+        field_validated = False
 
         snapshot = queries.get_control_panel_snapshot(session)
         generation_run_id = (
@@ -584,6 +586,7 @@ def build_control_panel_router() -> APIRouter:
                         source_batch_id=source_batch.id,
                         generation_run_id=generation_run_id,
                     )
+                    field_validated = not issues
 
         return templates.TemplateResponse(
             request,
@@ -593,6 +596,7 @@ def build_control_panel_router() -> APIRouter:
                 slot=slot,
                 field_value=field_value,
                 field_issues=issues,
+                field_validated=field_validated,
             ),
         )
 
@@ -670,7 +674,6 @@ def build_control_panel_router() -> APIRouter:
             refreshed_context = _build_tournament_template_context(
                 session,
                 snapshot=refreshed_snapshot,
-                form_state=context["tournament_form_state"],
                 event_id=creation.event.id,
             )
             refreshed_context["tournament_save_message"] = (
@@ -715,6 +718,8 @@ def build_control_panel_router() -> APIRouter:
             "seed": seed,
         }
         try:
+            if not context["tournament_saved_ready"]:
+                raise ValueError("Validate and save this event before starting Monte Carlo.")
             start = tournament_service.register_monte_carlo_run(
                 event_id=event_id,
                 iterations=iterations,
@@ -1322,7 +1327,7 @@ def build_control_panel_router() -> APIRouter:
             seed = int(payload.get("seed", 1))
             if from_form:
                 event = session.get(TournamentEvent, event_id)
-                if event is None or event.status == "draft":
+                if not _saved_tournament_ready(session, event):
                     raise ValueError("Validate and save this event before starting the official tournament.")
                 if not 1 <= seed <= 2**63 - 1:
                     raise ValueError("Enter a positive whole-number seed within the supported range.")
@@ -1360,6 +1365,7 @@ def build_control_panel_router() -> APIRouter:
             error = str(exc)
         context = _official_tournament_panel_context(session, event_id=event_id)
         context["official_launch_error"] = error
+        context["official_refresh_results"] = error is None
         return templates.TemplateResponse(request, "partials/tournament_official_panel.html", context)
 
     @router.get("/control/tournaments/{event_id}/summary", response_class=JSONResponse)
@@ -3029,6 +3035,25 @@ def _build_tournament_template_context(
         if event_summary
         else None
     )
+    official_summary = (
+        official_results(session, event_id=event_summary["event_id"]) if event_summary else None
+    )
+    completed = [result for result in (results_summary, official_summary) if result is not None]
+    latest_completed_result = max(
+        completed,
+        key=lambda result: (result["completed_at"] or "", result["simulation_run_id"]),
+        default={"run_type": "monte_carlo", "simulation_run_id": ""},
+    )
+    previous_result_types = set(session.scalars(
+        select(TournamentSimulationRun.run_type)
+        .join(TournamentEvent, TournamentSimulationRun.event_id == TournamentEvent.id)
+        .where(
+            TournamentEvent.id < event_summary["event_id"],
+            TournamentEvent.source_batch_id == source_batch.id,
+            TournamentSimulationRun.status == "succeeded",
+        )
+        .distinct()
+    )) if event_summary else set()
     return {
         "snapshot": snapshot,
         "tournament_slots": TOURNAMENT_PORTFOLIO_SLOTS,
@@ -3039,6 +3064,10 @@ def _build_tournament_template_context(
         "tournament_source_batch": source_batch,
         "tournament_event_summary": event_summary,
         "tournament_results_summary": results_summary,
+        "tournament_official_results": official_summary,
+        "tournament_results_mode": latest_completed_result["run_type"],
+        "tournament_latest_result_id": latest_completed_result["simulation_run_id"],
+        "previous_result_types": previous_result_types,
         "tournament_form_state": resolved_form_state,
         "tournament_monte_carlo_state": {
             "event_id": event_summary["event_id"] if event_summary else None,
@@ -3052,7 +3081,7 @@ def _build_tournament_template_context(
         "tournament_monte_carlo_message": None,
         "tournament_monte_carlo_error": None,
         "saved_tournament_event_id": None,
-        "tournament_submission_dirty": False,
+        "tournament_submission_dirty": form_state is not None,
         **_official_tournament_panel_context(
             session, event_id=event_summary["event_id"] if event_summary else None,
         ),
@@ -3117,22 +3146,24 @@ def _latest_tournament_form_state(
         .where(TournamentSubmission.event_id == event_id)
         .order_by(TournamentSubmission.id)
     ).scalars()
-    team_ids = {
-        _tournament_team_field_key(
+    team_ids = {}
+    team_validation = {}
+    team_validation_errors = {}
+    for submission in submission_rows:
+        group_input_id = group_input_ids_by_student_group_id.get(submission.student_group_id)
+        if group_input_id is None:
+            continue
+        field_key = _tournament_team_field_key(
             group_input_id,
             PortfolioSlot(
                 country_code=submission.slot_country_code,
                 division=submission.slot_division,
             ),
-        ): str(submission.team_id)
-        for submission in submission_rows
-        if (
-            group_input_id := group_input_ids_by_student_group_id.get(
-                int(submission.student_group_id)
-            )
         )
-        is not None
-    }
+        team_ids[field_key] = str(submission.team_id)
+        team_validation[field_key] = submission.validation_status
+        if submission.validation_status == "invalid":
+            team_validation_errors[field_key] = submission.validation_message or "Team is not eligible."
 
     return {
         "event_name": event.event_name,
@@ -3145,6 +3176,8 @@ def _latest_tournament_form_state(
             **group_names,
         },
         "team_ids": team_ids,
+        "team_validation": team_validation,
+        "team_validation_errors": team_validation_errors,
     }
 
 
@@ -3236,6 +3269,7 @@ def _tournament_team_field_context(
     slot: PortfolioSlot,
     field_value: str,
     field_issues: tuple[object, ...],
+    field_validated: bool = False,
 ) -> dict[str, Any]:
     return {
         "group_index": group_index,
@@ -3243,6 +3277,7 @@ def _tournament_team_field_context(
         "field_key": _tournament_team_field_key(group_index, slot),
         "field_value": field_value,
         "field_issues": field_issues,
+        "field_validated": field_validated,
     }
 
 
@@ -3344,6 +3379,17 @@ def _latest_tournament_event_summary(
     }
 
 
+def _saved_tournament_ready(session: Session, event: TournamentEvent | None) -> bool:
+    if event is None or event.status == "draft":
+        return False
+    statuses = set(session.scalars(
+        select(TournamentSubmission.validation_status)
+        .where(TournamentSubmission.event_id == event.id)
+        .distinct()
+    ))
+    return statuses == {"valid"}
+
+
 def _official_tournament_panel_context(
     session: Session, *, event_id: int | None,
 ) -> dict[str, Any]:
@@ -3352,16 +3398,11 @@ def _official_tournament_panel_context(
         TournamentService().latest_summary(event_id=event.id, session=session, run_type="official")
         if event is not None else None
     )
-    if run is not None and run["status"] == "succeeded":
-        group_names = dict(session.execute(
-            select(TournamentStudentGroup.id, TournamentStudentGroup.group_name)
-            .where(TournamentStudentGroup.event_id == event.id)
-        ).all())
-        for group in run["group_results"]:
-            group["group_name"] = group_names[group["student_group_id"]]
-        run["group_results"].sort(key=lambda group: group["final_rank"])
-        run["division_results"].sort(key=lambda division: division["slot_division"])
-    return {"official_event": event, "official_run": run}
+    return {
+        "official_event": event,
+        "official_run": run,
+        "tournament_saved_ready": _saved_tournament_ready(session, event),
+    }
 
 
 def _tournament_results_summary(
@@ -3370,7 +3411,7 @@ def _tournament_results_summary(
     event_id: int,
 ) -> dict[str, Any] | None:
     summary = TournamentService().latest_summary(
-        event_id=event_id, session=session, run_type="monte_carlo",
+        event_id=event_id, session=session, run_type="monte_carlo", completed_only=True,
     )
     if summary is None or summary["status"] != "succeeded":
         return None
@@ -3411,6 +3452,9 @@ def _tournament_results_summary(
             row["team_id"],
         ),
     )
+    team_count_by_division = {
+        row["slot_division"]: row["unique_team_count"] for row in summary["division_results"]
+    }
     for row in team_results:
         key = (
             int(row["team_id"]),
@@ -3425,6 +3469,12 @@ def _tournament_results_summary(
         )
         row["top_three_probability_display"] = _percentage_display(
             row["top_three_probability"]
+        )
+        row["win_percentage_display"] = _percentage_display(row["win_percentage"])
+        row["expected_match_wins"] = (
+            f'{_decimal_value(row["win_percentage"]) * (team_count_by_division[row["slot_division"]] - 1):.2f}'
+            if row["win_percentage"] is not None and row["slot_division"] in team_count_by_division
+            else "n/a"
         )
         row["probability_rank"] = None
 
@@ -3445,14 +3495,14 @@ def _tournament_results_summary(
             row["probability_rank"] = rank
     team_results.sort(
         key=lambda row: (
-            str(row["slot_division"]),
+            division_order(row["slot_division"]),
             int(row["probability_rank"] or 999),
         )
     )
 
     division_results = sorted(
         summary["division_results"],
-        key=lambda row: str(row["slot_division"]),
+        key=lambda row: division_order(row["slot_division"]),
     )
     group_results = sorted(
         summary["group_results"],
@@ -3464,6 +3514,10 @@ def _tournament_results_summary(
     )
     for row in group_results:
         row["group_name"] = group_names.get(row["student_group_id"], "Group")
+        distribution = row["rank_distribution"] or {}
+        row["champion_probability_display"] = _percentage_display(
+            Decimal(distribution.get("1", distribution.get(1, 0))) / summary["iteration_count"]
+        ) if summary["iteration_count"] else "n/a"
 
     team_result_by_team_slot = {
         (
@@ -3517,6 +3571,7 @@ def _tournament_results_summary(
             )
         selections.sort(
             key=lambda selection: (
+                division_order(selection["slot_division"]),
                 -_decimal_value(selection["championship_probability"] or 0),
                 -_decimal_value(selection["top_three_probability"] or 0),
                 _decimal_value(selection["average_finish"] or 999),

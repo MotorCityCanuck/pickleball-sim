@@ -1,0 +1,95 @@
+{% set results = tournament_results_summary %}
+{% if results.duplicate_credits %}
+    <section class="result-card">
+        <h5>Shared team credit</h5>
+        <p>Shared team selections are scored for every group that submitted that team.</p>
+        <ul>
+            {% for duplicate in results.duplicate_credits %}
+                <li>Team {{ duplicate.team_id }} · {{ duplicate.slot_country_code }} · {{ division_labels.get(duplicate.slot_division, duplicate.slot_division) }} · {{ duplicate.credit_count }} groups: {{ duplicate.credited_groups | join(', ') }}</li>
+            {% endfor %}
+        </ul>
+    </section>
+{% endif %}
+
+<div class="result-division-grid">
+    {% for division in results.division_results %}
+        <section class="result-card">
+            <h5>{{ division_labels.get(division.slot_division, division.slot_division) }}</h5>
+            <p>Teams {{ division.unique_team_count }} · Matches per run {{ division.match_count }}</p>
+            {% if division.champion_team_id %}<p>Champion · Team {{ division.champion_team_id }}</p>{% endif %}
+        </section>
+    {% endfor %}
+</div>
+
+<section class="result-card">
+    <h5>Championship and medal probabilities</h5>
+    <div class="result-scroll" tabindex="0" role="region" aria-label="Championship and medal probabilities">
+        <table class="result-table">
+            <thead><tr>
+                <th scope="col" class="result-text">Team</th><th scope="col" class="result-text">Student<br>Group</th>
+                <th scope="col">Country</th><th scope="col" class="result-text">Division</th>
+                <th scope="col">Championship<br>Probability</th><th scope="col">Medal<br>Probability</th>
+                <th scope="col">Avg.<br>Finish</th><th scope="col">Win<br>Rate</th><th scope="col">Est. Match<br>Wins</th>
+            </tr></thead>
+            <tbody>
+                {% for team in results.team_results %}
+                    <tr{% if team.probability_rank == 1 %} class="result-winner"{% endif %}>
+                        <th scope="row" class="result-text">Team {{ team.team_id }}{% if team.credit_count > 1 %} ({{ team.credit_count }} groups){% endif %}</th>
+                        <td class="result-text result-name">{{ team.credited_groups | join(', ') or 'n/a' }}</td>
+                        <td>{{ team.slot_country_code }}</td><td class="result-text">{{ division_labels.get(team.slot_division, team.slot_division) }}</td>
+                        <td>{{ team.championship_probability_display }}</td><td>{{ team.top_three_probability_display }}</td>
+                        <td>{{ team.average_finish or 'n/a' }}</td><td>{{ team.win_percentage_display }}</td><td>{{ team.expected_match_wins }}</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="result-card">
+    <h5>Consulting group leaderboard</h5>
+    <div class="result-scroll" tabindex="0" role="region" aria-label="Consulting group leaderboard">
+        <table class="result-table">
+            <thead><tr>
+                <th scope="col" class="result-text">Group</th><th scope="col">Championship<br>Probability</th>
+                <th scope="col">Expected<br>Score</th><th scope="col">Avg.<br>Rank</th>
+            </tr></thead>
+            <tbody>
+                {% for group in results.group_results %}
+                    <tr>
+                        <th scope="row" class="result-text result-name">{{ group.group_name }}</th>
+                        <td>{{ group.champion_probability_display }}</td>
+                        <td>{{ group.expected_score or group.official_score or 'n/a' }}</td>
+                        <td>{{ group.average_rank or group.final_rank or 'n/a' }}</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="result-card">
+    <h5>Consulting group scoring details</h5>
+    {% for outcome in results.group_outcomes %}
+        <details>
+            <summary>{{ outcome.group_name }} · Expected score {{ outcome.aggregate_score or 'n/a' }} · Avg. rank {{ outcome.average_rank or 'n/a' }}</summary>
+            <div class="result-scroll" tabindex="0" role="region" aria-label="{{ outcome.group_name }} scoring details">
+                <table class="result-table">
+                    <thead><tr>
+                        <th scope="col" class="result-text">Team</th><th scope="col">Country</th><th scope="col" class="result-text">Division</th>
+                        <th scope="col">Championship<br>Probability</th><th scope="col">Medal<br>Probability</th><th scope="col">Avg.<br>Finish</th>
+                    </tr></thead>
+                    <tbody>
+                        {% for selection in outcome.selections %}
+                            <tr>
+                                <th scope="row" class="result-text">Team {{ selection.team_id }}</th><td>{{ selection.slot_country_code }}</td>
+                                <td class="result-text">{{ division_labels.get(selection.slot_division, selection.slot_division) }}</td>
+                                <td>{{ selection.championship_probability_display }}</td><td>{{ selection.top_three_probability_display }}</td><td>{{ selection.average_finish or 'n/a' }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </details>
+    {% endfor %}
+</section>

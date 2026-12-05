@@ -1,0 +1,119 @@
+{% macro points(value) -%}
+    {%- set text = value | string -%}
+    {{- text.rstrip('0').rstrip('.') if '.' in text else text -}}
+{%- endmacro %}
+{% set result = tournament_official_results %}
+<p>{{ tournament_event_summary.event_name }} · {{ tournament_event_summary.tournament_date }} · Official run {{ result.simulation_run_id }} · Succeeded · Seed {{ result.seed }} · Single realization</p>
+<section class="result-card">
+    <h5>Overall consulting group standings</h5>
+    {% if result.group_results %}
+        <p class="result-champion">Overall champion <strong>{{ result.group_results[0].group_name }}</strong></p>
+    {% endif %}
+    <div class="result-scroll" tabindex="0" role="region" aria-label="Overall consulting group standings">
+        <table class="result-table">
+            <thead><tr>
+                <th scope="col">Rank</th><th scope="col" class="result-text">Group</th><th scope="col">Actual<br>Points</th>
+                <th scope="col">Champions</th><th scope="col">Runners-up</th><th scope="col">Match<br>Wins</th>
+                {% if result.show_top_four_points %}<th scope="col">Top<br>Four</th>{% endif %}
+            </tr></thead>
+            <tbody>
+                {% for group in result.group_results %}
+                    <tr{% if group.final_rank == 1 %} class="result-winner"{% endif %}>
+                        <td>{{ group.final_rank }}</td><th scope="row" class="result-text result-name">{{ group.group_name }}</th>
+                        <td>{{ points(group.official_score) }}</td><td>{{ group.champion_count }}</td>
+                        <td>{{ group.runner_up_count }}</td><td>{{ group.match_wins }}</td>
+                        {% if result.show_top_four_points %}<td>{{ group.top_four_count }}</td>{% endif %}
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% for group in result.group_results %}
+        <details>
+            <summary>{{ group.group_name }} team points</summary>
+            <div class="result-scroll" tabindex="0" role="region" aria-label="{{ group.group_name }} team points">
+                <table class="result-table">
+                    <thead><tr>
+                        <th scope="col" class="result-text">Division</th><th scope="col">Team</th><th scope="col">Country</th>
+                        <th scope="col">Champion<br>Points</th><th scope="col">Runner-up<br>Points</th><th scope="col">Match-win<br>Points</th>
+                        {% if result.show_top_four_points %}<th scope="col">Top-four<br>Points</th>{% endif %}
+                    </tr></thead>
+                    <tbody>
+                        {% for credit in group.contributions %}
+                            <tr>
+                                <td class="result-text">{{ division_labels.get(credit.team.slot_division, credit.team.slot_division) }}</td>
+                                <td>{{ credit.team.team_id }}</td><td>{{ credit.team.slot_country_code }}</td>
+                                <td>{{ points(credit.champion_points) }}</td><td>{{ points(credit.runner_up_points) }}</td><td>{{ points(credit.match_win_points) }}</td>
+                                {% if result.show_top_four_points %}<td>{{ points(credit.top_four_points) }}</td>{% endif %}
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </details>
+    {% endfor %}
+</section>
+
+<h4>Official division champions and standings</h4>
+{% for division in result.division_results %}
+    {% set division_label = division_labels.get(division.slot_division, division.slot_division) %}
+    <section class="result-card">
+        <h5>{{ division_label }} · Combined Canada–USA</h5>
+        <div class="result-places">
+            {% for team in division.standings[:2] %}
+                <p{% if team.final_rank == 1 %} class="result-champion"{% endif %}>
+                    <strong>{{ 'Champion' if team.final_rank == 1 else 'Runner-up' }}</strong> · Team {{ team.team_id }} ({{ team.slot_country_code }})
+                </p>
+            {% endfor %}
+        </div>
+        <div class="result-scroll" tabindex="0" role="region" aria-label="{{ division_label }} standings">
+            <table class="result-table">
+                <thead><tr>
+                    <th scope="col">Rank</th><th scope="col">Team</th><th scope="col">Country</th><th scope="col" class="result-text">Recommending<br>Groups</th>
+                    <th scope="col">Match<br>Wins</th><th scope="col">Match<br>Losses</th><th scope="col">Games<br>Won</th><th scope="col">Games<br>Lost</th>
+                    <th scope="col">Game<br>Differential</th><th scope="col">Point<br>Differential</th>
+                </tr></thead>
+                <tbody>
+                    {% for team in division.standings %}
+                        <tr{% if team.final_rank == 1 %} class="result-winner"{% endif %}>
+                            <td>{{ team.final_rank }}</td><th scope="row">{{ team.team_id }}</th><td>{{ team.slot_country_code }}</td>
+                            <td class="result-text result-name">{{ team.credited_groups | join(', ') }}</td>
+                            <td>{{ team.match_wins }}</td><td>{{ team.match_losses }}</td><td>{{ team.games_won }}</td><td>{{ team.games_lost }}</td>
+                            <td>{{ team.games_won - team.games_lost }}</td><td>{{ team.point_differential }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <details>
+            <summary>Match results ({{ division.matches | length }})</summary>
+            <div class="result-scroll" tabindex="0" role="region" aria-label="{{ division_label }} match results">
+                <table class="result-table result-matches">
+                    <thead><tr><th scope="col">Match</th><th scope="col">Team</th><th scope="col">Country</th><th scope="col" class="result-text">Outcome</th>
+                        {% for number in division.game_numbers %}<th scope="col">Game<br>{{ number }}</th>{% endfor %}
+                    </tr></thead>
+                    {% for row in division.matches %}
+                        {% if not loop.first %}
+                            <tbody class="result-match-gap" aria-hidden="true"><tr><td colspan="{{ 4 + (division.game_numbers | length) }}"></td></tr></tbody>
+                        {% endif %}
+                        <tbody class="result-match-block" data-official-match-id="{{ row.match.id }}">
+                            {% for team in (row.team_one, row.team_two) %}
+                                {% set team_one = loop.first %}
+                                {% set winner = team.team_id == row.match.winning_team_id %}
+                                <tr{% if winner %} class="result-winner"{% endif %}>
+                                    {% if team_one %}<th scope="rowgroup" rowspan="2">{{ row.match.match_number }}</th>{% endif %}
+                                    <th scope="row">{{ team.team_id }}</th><td>{{ team.slot_country_code }}</td>
+                                    <td class="result-text">{% if winner %}<span class="result-winner-label">Winner</span>{% endif %}</td>
+                                    {% for number in division.game_numbers %}
+                                        {% set game = row.games.get(number) %}
+                                        <td{% if game %} data-game-number="{{ number }}"{% endif %}>{{ (game.team_one_score if team_one else game.team_two_score) if game else '—' }}</td>
+                                    {% endfor %}
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    {% endfor %}
+                </table>
+            </div>
+        </details>
+    </section>
+{% endfor %}

@@ -230,12 +230,13 @@ class TournamentService:
         event_id: int,
         session: Session | None = None,
         run_type: str | None = None,
+        completed_only: bool = False,
     ) -> dict[str, Any] | None:
         """Fetch compact latest summary for one event."""
         if session is not None:
-            return latest_run_summary(session, event_id=event_id, run_type=run_type)
+            return latest_run_summary(session, event_id=event_id, run_type=run_type, completed_only=completed_only)
         with session_scope() as active_session:
-            return latest_run_summary(active_session, event_id=event_id, run_type=run_type)
+            return latest_run_summary(active_session, event_id=event_id, run_type=run_type, completed_only=completed_only)
 
     def official_match_detail(
         self,

@@ -2,6 +2,7 @@
 from datetime import date
 from decimal import Decimal
 import json
+import re
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -92,6 +93,34 @@ def test_tournament_form_retains_saved_date(session):
     assert state["tournament_date"] == "2025-03-15"
 
 
+def test_saved_tournament_launch_readiness_survives_reload_and_execution(session):
+    _seed_two_valid_teams(session)
+    service = TournamentService()
+    event = _create_event(service, session).event
+    snapshot = SimpleNamespace(
+        generation_run_summary=SimpleNamespace(generation_run_id=1, generation_name="Test run"),
+    )
+
+    def context(**kwargs):
+        return tournament_routes._build_tournament_template_context(session, snapshot=snapshot, **kwargs)
+
+    assert not context()["tournament_saved_ready"]
+    service.validate_event(event_id=event.id, session=session)
+    session.commit()
+    saved = context()
+    assert saved["tournament_saved_ready"] and not saved["tournament_submission_dirty"]
+    edited = context(form_state={**saved["tournament_form_state"], "group_names": {"1": "Edited"}})
+    assert edited["tournament_submission_dirty"]
+    service.run_monte_carlo(event_id=event.id, iterations=2, seed=42, session=session)
+    session.commit()
+    reloaded = context()
+    assert reloaded["tournament_saved_ready"] and not reloaded["tournament_submission_dirty"]
+    submission = session.scalars(select(TournamentSubmission)).first()
+    submission.validation_status = "invalid"
+    session.commit()
+    assert not context()["tournament_saved_ready"]
+
+
 def test_tournament_form_saves_current_configuration_as_a_snapshot(session, monkeypatch):
     _seed_two_valid_teams(session)
     for team_id, country, division in (
@@ -117,7 +146,9 @@ def test_tournament_form_saves_current_configuration_as_a_snapshot(session, monk
     })
     selected = SimpleNamespace(config_payload=_event_settings(enabled=False))
     lifecycle = SimpleNamespace(load_current_valid_version=lambda session: selected)
-    snapshot = SimpleNamespace(generation_run_summary=SimpleNamespace(generation_run_id=1))
+    snapshot = SimpleNamespace(
+        generation_run_summary=SimpleNamespace(generation_run_id=1, generation_name="Test run"),
+    )
     queries = SimpleNamespace(get_control_panel_snapshot=lambda session: snapshot)
     templates = SimpleNamespace(TemplateResponse=lambda request, name, context: context)
     monkeypatch.setattr(tournament_routes, "get_templates", lambda: templates)
@@ -128,12 +159,26 @@ def test_tournament_form_saves_current_configuration_as_a_snapshot(session, monk
 
     for enabled in (False, True):
         selected.config_payload = _event_settings(enabled=enabled)
+        if enabled:
+            revision = json.loads(form)
+            revision["group_names"] = {"1": "Revised Group 1"}
+            form = json.dumps(revision)
         context = save(
             request=None, event_name=f"Class Tournament {enabled}", tournament_date="2025-03-15",
             tournament_payload_json=form, session=session, queries=queries,
             tournament_service=TournamentService(), lifecycle=lifecycle,
         )
         assert context["saved_tournament_event_id"], context["tournament_save_error"]
+        assert set(context["tournament_form_state"]["team_validation"].values()) == {"valid"}
+        if not enabled:
+            TournamentService().run_official(
+                event_id=context["saved_tournament_event_id"], seed=22, session=session,
+            )
+            session.commit()
+        else:
+            assert context["tournament_form_state"]["group_names"]["1"] == "Revised Group 1"
+            assert context["official_run"] is None
+            assert context["previous_result_types"] == {"official"}
 
     events = session.scalars(select(TournamentEvent).order_by(TournamentEvent.id)).all()
     assert [event.config_snapshot for event in events] == [
@@ -297,7 +342,7 @@ def test_official_launch_form_shows_status_and_independent_results(session):
         session=session, tournament_service=service, background_runner=background_runner,
     )
     pending = start(**launch).body.decode()
-    assert "Pending" in pending and "every 2s" in pending
+    assert "Pending" in pending and 'hx-trigger="load"' in pending
     assert 'data-official-active="true"' in pending and "disabled" in pending
 
     duplicate = start(**launch).body.decode()
@@ -306,15 +351,104 @@ def test_official_launch_form_shows_status_and_independent_results(session):
     run_id = queued[0]["simulation_run_id"]
     service._execute_run(simulation_run_id=run_id, session=session)
     session.commit()
-    service.run_monte_carlo(event_id=event_id, iterations=1, seed=1, session=session)
+    monte = service.run_monte_carlo(event_id=event_id, iterations=1, seed=1, session=session)
+    service.register_monte_carlo_run(event_id=event_id, iterations=2, seed=2, session=session)
+    service.register_official_run(event_id=event_id, seed=24, session=session)
+    snapshot = SimpleNamespace(
+        generation_run_summary=SimpleNamespace(generation_run_id=1, generation_name="Test run"),
+    )
+    context = tournament_routes._build_tournament_template_context(session, snapshot=snapshot)
+    assert context["tournament_results_mode"] == "monte_carlo"
+    assert context["tournament_results_summary"]["simulation_run_id"] == monte.simulation_run.id
+    official = context["tournament_official_results"]
+    assert (official["simulation_run_id"], official["seed"]) == (run_id, 23)
+    assert all(
+        sum(
+            row["champion_points"] + row["runner_up_points"] + row["match_win_points"]
+            for row in group["contributions"]
+        ) == Decimal(group["official_score"])
+        for group in official["group_results"]
+    )
+    games = official["division_results"][0]["matches"][0]["games"]
+    assert [(g.team_one_score, g.team_two_score) for g in games.values()] == [
+        (g.team_one_score, g.team_two_score)
+        for g in session.scalars(select(TournamentOfficialGame).order_by(TournamentOfficialGame.game_number))
+    ]
+    panels = tournament_routes.get_templates().get_template("partials/tournament_simulation_panels.html")
+    rendered = panels.render(context)
+    assert 'data-results-mode="official" hidden' in rendered
+    assert "Official division champions" in rendered
+    assert "Overall consulting group standings" in rendered
+    assert "Group 1" in rendered and "Group 2" in rendered
+    assert rendered.count("Showing the last completed run below.") == 2
+    monte_markup = rendered.split('id="tournament-monte-carlo-panel"', 1)[1].split("</section>", 1)[0]
+    official_markup = rendered.split('id="tournament-official-panel"', 1)[1].split("</section>", 1)[0]
+    assert 'hx-indicator="#tournament-monte-carlo-launching"' in monte_markup
+    assert 'hx-indicator="#tournament-official-launching"' in official_markup
+    assert "Submitting official" not in monte_markup and "Submitting Monte Carlo" not in official_markup
+    assert 'class="htmx-indicator"' not in monte_markup + official_markup
+    assert "Match<br>Wins" in rendered and "Point<br>Differential" in rendered
+    assert "Game<br>3" in rendered and rendered.count('data-game-number="3"') == 2
+    assert 'class="result-table result-matches"' in rendered
+    assert all(f"<td>{Decimal(group['official_score']):.0f}</td>" in rendered for group in official["group_results"])
+    dirty = panels.render({**context, "tournament_submission_dirty": True})
+    assert 'id="tournament-results-content" style="display:none' in dirty
 
-    official = template.render(tournament_routes._official_tournament_panel_context(session, event_id=event_id))
-    assert f"Official run {run_id} · Succeeded" in official
-    assert "Seed 23" in official
-    assert "Official division champions" in official
-    assert "Overall consulting group standings" in official
-    assert "Group 1" in official and "Group 2" in official
-    assert "every 2s" not in official
+
+def test_results_render_all_twelve_teams_six_groups_and_match_blocks(session):
+    service = TournamentService()
+    groups = tuple(StudentGroup(group_id, f"Consulting Group {group_id}") for group_id in range(1, 7))
+    submissions = []
+    for group in groups:
+        for offset, country in enumerate(("CA", "US")):
+            team_id = 100 + 2 * group.id + offset
+            _seed_valid_team(
+                session, team_id=team_id, player_ids=(team_id * 2, team_id * 2 + 1),
+                ratings=(Decimal(1500 + team_id), Decimal(1510 + team_id)), country_code=country,
+            )
+            submissions.append(TeamSubmission(group.id, PortfolioSlot(country, "mens_doubles"), team_id))
+    event = service.create_event(
+        event_name="Reporting completeness", source_batch_id=2, tournament_date=date(2025, 3, 15),
+        student_groups=groups, submissions=tuple(submissions), session=session,
+    ).event
+    service.run_monte_carlo(event_id=event.id, iterations=1, seed=22, session=session)
+    service.run_official(event_id=event.id, seed=23, session=session)
+    snapshot = SimpleNamespace(
+        generation_run_summary=SimpleNamespace(generation_run_id=1, generation_name="Test run"),
+    )
+    context = tournament_routes._build_tournament_template_context(session, snapshot=snapshot)
+    template = tournament_routes.get_templates().get_template("partials/tournament_simulation_panels.html")
+    markup = template.render(context)
+    monte, official = markup.split('data-results-mode="official"', 1)
+    official_standings = official.split("<summary>Match results", 1)[0].split('aria-label="Men’s doubles standings"', 1)[1]
+    official_leaderboard = official.split("Overall consulting group standings", 2)[2].split("</table>", 1)[0]
+    monte_standings = monte.split('aria-label="Championship and medal probabilities"', 1)[1].split("</table>", 1)[0]
+    monte_leaderboard = monte.split('aria-label="Consulting group leaderboard"', 1)[1].split("</table>", 1)[0]
+    for submission in submissions:
+        assert f'>{submission.team_id}</th>' in official_standings
+        assert f'>Team {submission.team_id}</th>' in monte_standings
+    for group in groups:
+        assert f">{group.name}</th>" in official_leaderboard
+        assert f">{group.name}</th>" in monte_leaderboard
+
+    matches = re.findall(r'<tbody class="result-match-block" data-official-match-id="(\d+)">(.*?)</tbody>', official, re.S)
+    assert len(matches) == 66
+    for match_id, block in matches:
+        persisted = service.official_match_detail(official_match_id=int(match_id), session=session)
+        rows = re.findall(r"<tr[^>]*>.*?</tr>", block, re.S)
+        assert len(rows) == 2 and block.count('scope="rowgroup" rowspan="2"') == 1
+        assert block.count('class="result-winner"') == 1
+        for row, team_id, score_key in zip(
+            rows,
+            (persisted["team_one_id"], persisted["team_two_id"]),
+            ("team_one_score", "team_two_score"),
+        ):
+            assert ('class="result-winner"' in row) == (team_id == persisted["winning_team_id"])
+            assert re.findall(r'data-game-number="(\d+)">(\d+)</td>', row) == [
+                (str(game["game_number"]), str(game[score_key])) for game in persisted["games"]
+            ]
+    assert official.count('<tbody class="result-match-gap"') == 65
+    assert re.findall(r"<details[^>]*>", official) == ["<details>"] * 7
 
 
 @pytest.mark.parametrize("status", ("pending", "running"))

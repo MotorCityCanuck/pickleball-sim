@@ -1,26 +1,28 @@
-<label class="tournament-team-field" style="display:grid; gap:6px;">
+{% set field_error = field_issues[0].message if field_issues else saved_field_error | default('') %}
+{% set validation_state = 'invalid' if field_value and field_error else 'valid' if field_value and field_validated else 'neutral' %}
+<label class="tournament-team-field" style="display:grid; gap:6px; align-content:start; min-width:0;">
     <span style="font-size:12px; color:#5a6477; text-transform:uppercase;">
         {{ slot.country_code }} {{ slot.division.replace('_', ' ') }}
     </span>
     <input
         name="{{ field_key }}"
         data-tournament-team-id="{{ field_key }}"
+        data-validation-state="{{ validation_state }}"
+        aria-invalid="{{ 'true' if validation_state == 'invalid' else 'false' }}"
+        aria-describedby="{{ field_key }}-validation"
         inputmode="numeric"
         value="{{ field_value }}"
-        {% if not group_enabled %}disabled{% endif %}
+        {% if not (group_enabled | default(true)) %}disabled{% endif %}
         hx-post="/control/tournaments/submissions/validate-field"
         hx-trigger="change delay:200ms"
         hx-target="closest .tournament-team-field"
         hx-swap="outerHTML"
-        hx-sync="closest form:replace"
+        hx-sync="closest form:abort"
         hx-include="closest .tournament-team-field, #tournament-submission-form [name='tournament_date']"
         hx-params="{{ field_key }},tournament_date,field_key,group_index,country_code,division"
         hx-vals='{"field_key": "{{ field_key }}", "group_index": {{ group_index }}, "country_code": "{{ slot.country_code }}", "division": "{{ slot.division }}"}'
-        style="border:1px solid {% if field_issues %}#b42318{% else %}#d6d9df{% endif %}; border-radius:8px; padding:9px 10px; font-size:14px;"
+        style="border-width:3px; border-style:solid; border-radius:8px; padding:7px 8px; font-size:14px; width:100%; min-width:0; box-sizing:border-box;"
     >
-    {% if field_issues %}
-        <span style="color:#8f1d18; font-size:12px;">
-            {{ field_issues | map(attribute='message') | join(' ') }}
-        </span>
-    {% endif %}
+    <span id="{{ field_key }}-validation" data-field-validation-message aria-live="polite"
+          style="color:#8f1d18; font-size:12px; overflow-wrap:anywhere;">{% if validation_state == 'invalid' %}{{ field_error }}{% endif %}</span>
 </label>

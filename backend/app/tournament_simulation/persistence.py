@@ -194,11 +194,15 @@ def latest_run_summary(
     *,
     event_id: int,
     run_type: str | None = None,
+    completed_only: bool = False,
 ) -> dict[str, Any] | None:
     """Return a compact latest-result summary for one event."""
     statement = select(TournamentSimulationRun).where(TournamentSimulationRun.event_id == event_id)
     if run_type is not None:
         statement = statement.where(TournamentSimulationRun.run_type == run_type)
+    if completed_only:
+        statement = statement.where(TournamentSimulationRun.status == "succeeded")
+        statement = statement.order_by(TournamentSimulationRun.completed_at.desc().nulls_last())
     run = session.scalar(statement.order_by(TournamentSimulationRun.id.desc()).limit(1))
     if run is None:
         return None
@@ -223,6 +227,8 @@ def latest_run_summary(
         "run_type": run.run_type,
         "status": run.status,
         "seed": run.seed,
+        "iteration_count": run.iteration_count,
+        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
         "error_message": run.error_message,
         "team_results": [
             {
@@ -235,6 +241,10 @@ def latest_run_summary(
                 "win_percentage": _decimal_or_none(row.win_percentage),
                 "final_rank": row.final_rank,
                 "match_wins": row.match_wins,
+                "match_losses": row.match_losses,
+                "games_won": row.games_won,
+                "games_lost": row.games_lost,
+                "point_differential": row.point_differential,
             }
             for row in team_rows
         ],
@@ -246,6 +256,10 @@ def latest_run_summary(
                 "average_rank": _decimal_or_none(row.average_rank),
                 "final_rank": row.final_rank,
                 "rank_distribution": row.rank_distribution,
+                "champion_count": row.champion_count,
+                "runner_up_count": row.runner_up_count,
+                "top_four_count": row.top_four_count,
+                "match_wins": row.match_wins,
             }
             for row in group_rows
         ],
