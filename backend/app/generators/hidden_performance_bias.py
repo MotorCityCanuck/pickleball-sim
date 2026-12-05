@@ -149,12 +149,42 @@ def compute_fatigue_adjustment(
     """Return a workload penalty based on recent game volume."""
     if not config.enabled:
         return ZERO
-    if _has_recovered(team, match_context, config):
+
+    fatigue_override = getattr(team, "fatigue_override", None)
+    if fatigue_override is not None:
+        return fatigue_override
+
+    last_match_dates = match_context.get("last_match_dates_by_team", {})
+    last_match_date = (
+        last_match_dates.get(getattr(team, "id", None))
+        if isinstance(last_match_dates, Mapping)
+        else None
+    )
+    return compute_workload_fatigue_adjustment(
+        getattr(team, "recent_game_count", 0) or 0,
+        match_date=match_context.get("match_date"),
+        last_match_date=last_match_date,
+        config=config,
+    )
+
+
+def compute_workload_fatigue_adjustment(
+    recent_game_count: int,
+    *,
+    match_date: date | None,
+    last_match_date: date | None,
+    config: Any,
+) -> Decimal:
+    """Apply the recovery threshold and cap to one workload."""
+    if (
+        isinstance(match_date, date)
+        and isinstance(last_match_date, date)
+        and (match_date - last_match_date).days >= int(config.recovery_days_threshold)
+    ):
         return ZERO
 
-    recent_games = _decimal(getattr(team, "recent_game_count", 0) or 0)
     penalty = clamp(
-        recent_games * _decimal(config.points_per_recent_game),
+        _decimal(recent_game_count) * _decimal(config.points_per_recent_game),
         ZERO,
         _decimal(config.max_rating_penalty),
     )
@@ -248,22 +278,6 @@ def _is_close_match(
         expected_competitiveness is not None
         and expected_competitiveness >= _decimal(threshold)
     )
-
-
-def _has_recovered(
-    team: Any,
-    match_context: Mapping[str, Any],
-    config: Any,
-) -> bool:
-    last_match_dates = match_context.get("last_match_dates_by_team", {})
-    match_date = match_context.get("match_date")
-    if not isinstance(last_match_dates, Mapping) or not isinstance(match_date, date):
-        return False
-
-    last_match_date = last_match_dates.get(getattr(team, "id", None))
-    if not isinstance(last_match_date, date):
-        return False
-    return (match_date - last_match_date).days >= int(config.recovery_days_threshold)
 
 
 def _region_strength(team: Any, config: Any) -> Decimal:

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.default_configuration import DEFAULT_CONFIG_PAYLOAD
 from app.db.session import SessionLocal, session_scope
-from app.generators.matches import MatchGenerationConfig
+from app.generators.matches import FatigueBiasConfig, MatchGenerationConfig
 from app.models import (
     JobStatus,
     TournamentEvent,
@@ -345,6 +345,7 @@ class TournamentService:
         session: Session,
         regional_strength_map: Mapping[str, Decimal] | None = None,
         recent_pair_window_days: int = 0,
+        fatigue_config: FatigueBiasConfig | None = None,
     ) -> ValidatedTournamentInput:
         event = _event_or_raise(session, event_id)
         group_input_id_by_db_id = _group_input_id_by_db_id(session, event_id=event.id)
@@ -364,6 +365,7 @@ class TournamentService:
             generation_run_id=event.generation_run_id,
             regional_strength_map=regional_strength_map,
             recent_pair_window_days=recent_pair_window_days,
+            fatigue_config=fatigue_config,
         )
         _update_submission_validation_statuses(
             session,
@@ -449,12 +451,13 @@ class TournamentService:
                 event=event,
                 seed=int(simulation_run.seed or 1),
             )
-            regional_strength = simulation_config.hidden_bias_config.regional_strength
+            hidden_bias = simulation_config.hidden_bias_config
             validation = self._validate_event(
                 event_id=event.id,
                 session=session,
-                regional_strength_map=regional_strength.strength_map,
+                regional_strength_map=hidden_bias.regional_strength.strength_map,
                 recent_pair_window_days=simulation_config.game_config.rematch_penalty_window_days,
+                fatigue_config=hidden_bias.fatigue if hidden_bias.enabled else None,
             )
             if not validation.is_valid:
                 raise ValueError("Tournament event has invalid submissions")

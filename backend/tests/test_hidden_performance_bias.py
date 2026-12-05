@@ -22,6 +22,7 @@ from app.generators.hidden_performance_bias import (  # noqa: E402
     compute_hidden_team_adjustment_breakdown,
     compute_partnership_affinity_adjustment,
     compute_region_strength_adjustment,
+    compute_workload_fatigue_adjustment,
 )
 from app.generators.matches import MatchGenerationConfig  # noqa: E402
 from app.tournament_simulation.dtos import TournamentTeamEntry  # noqa: E402
@@ -165,6 +166,43 @@ def test_fatigue_recovery_threshold_removes_penalty():
     )
 
     assert adjustment == Decimal("0")
+
+
+@pytest.mark.parametrize(
+    ("games", "last_played", "expected"),
+    [
+        (0, None, "0"),
+        (4, date(2025, 12, 30), "-8"),
+        (13, date(2025, 12, 30), "-25"),
+        (13, date(2025, 12, 29), "0"),
+    ],
+)
+def test_individual_workload_applies_penalty_cap_and_recovery(games, last_played, expected):
+    adjustment = compute_workload_fatigue_adjustment(
+        games,
+        match_date=date(2026, 1, 1),
+        last_match_date=last_played,
+        config=hidden_config().fatigue,
+    )
+
+    assert adjustment == Decimal(expected)
+
+
+def test_tournament_fatigue_override_is_included_in_combined_cap():
+    team = TournamentTeamEntry(
+        1, "US", "mens_doubles", Decimal("1600"), avg_age=Decimal("75"),
+        fatigue_override=Decimal("-25"),
+    )
+    opponent = TournamentTeamEntry(
+        2, "US", "mens_doubles", Decimal("1600"), avg_age=Decimal("25")
+    )
+    config = hidden_config({"enabled": True})
+
+    breakdown = compute_hidden_team_adjustment_breakdown(team, opponent, {}, config)
+
+    assert breakdown.fatigue == Decimal("-25")
+    assert breakdown.total_before_cap < Decimal("-50")
+    assert breakdown.total == Decimal("-50")
 
 
 def test_regional_strength_unknown_regions_default_to_zero():

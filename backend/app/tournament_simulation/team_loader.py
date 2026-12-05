@@ -11,6 +11,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.generators.hidden_performance_bias import ZERO, compute_workload_fatigue_adjustment
+from app.generators.matches import FatigueBiasConfig
 from app.models import (
     ClubMembership,
     Match,
@@ -86,6 +88,12 @@ class _LoadedTeam:
 
 
 @dataclass(frozen=True)
+class _HistoricalActivity:
+    partnership_matches_by_pair: dict[tuple[int, int], tuple[int, int]]
+    fatigue_by_player_id: dict[int, Decimal]
+
+
+@dataclass(frozen=True)
 class _ValidationContext:
     source_batch: MonthlyBatch
     tournament_date: date
@@ -94,7 +102,7 @@ class _ValidationContext:
     roster_rows_by_team_id: dict[int, tuple[dict[str, object], ...]]
     ratings_by_player_id: dict[int, Decimal]
     club_ids_by_player_id: dict[int, set[int]]
-    activity_counts_by_pair: dict[tuple[int, int], tuple[int, int, int]]
+    historical_activity: _HistoricalActivity
 
 
 def source_month_boundary(source_month: date) -> date:
@@ -130,6 +138,7 @@ def load_validated_tournament_input(
     generation_run_id: int | None = None,
     regional_strength_map: Mapping[str, Decimal] | None = None,
     recent_pair_window_days: int = 0,
+    fatigue_config: FatigueBiasConfig | None = None,
 ) -> ValidatedTournamentInput:
     """Validate submissions and load runnable tournament divisions."""
     source_batch = _resolve_source_batch(
@@ -143,6 +152,7 @@ def load_validated_tournament_input(
         source_batch=source_batch,
         tournament_date=tournament_date,
         recent_pair_window_days=recent_pair_window_days,
+        fatigue_config=fatigue_config,
     )
 
     issues: list[SubmissionValidationIssue] = []
@@ -258,6 +268,7 @@ def _build_validation_context(
     source_batch: MonthlyBatch,
     tournament_date: date,
     recent_pair_window_days: int = 0,
+    fatigue_config: FatigueBiasConfig | None = None,
 ) -> _ValidationContext:
     team_ids = {submission.team_id for submission in submissions}
     teams_by_id = (
@@ -311,12 +322,15 @@ def _build_validation_context(
             player_ids=player_ids,
             as_of=source_batch.batch_month,
         ),
-        activity_counts_by_pair=_team_activity_counts_by_pair(
+        historical_activity=_load_historical_activity(
             session,
+            player_ids=player_ids,
             player_pairs=player_pairs,
             source_batch=source_batch,
+            tournament_date=tournament_date,
             historical_cutoff=historical_cutoff,
             recent_pair_start=recent_pair_start,
+            fatigue_config=fatigue_config,
         ),
     )
 
@@ -440,9 +454,14 @@ def _load_team_entry(
     club_ids_by_player = validation_context.club_ids_by_player_id
     first_club_ids = club_ids_by_player.get(first_player_id, set())
     second_club_ids = club_ids_by_player.get(second_player_id, set())
-    prior_match_count, recent_match_count, recent_game_count = (
-        validation_context.activity_counts_by_pair.get(player_ids, (0, 0, 0))
+    activity = validation_context.historical_activity
+    prior_match_count, recent_match_count = activity.partnership_matches_by_pair.get(
+        player_ids, (0, 0)
     )
+    average_fatigue = (
+        activity.fatigue_by_player_id.get(first_player_id, ZERO)
+        + activity.fatigue_by_player_id.get(second_player_id, ZERO)
+    ) / 2
     average_rating = (
         sum(validation_context.ratings_by_player_id[player_id] for player_id in player_ids)
         / Decimal("2")
@@ -460,10 +479,10 @@ def _load_team_entry(
         has_shared_club=bool(first_club_ids & second_club_ids),
         team_total_prior_matches=prior_match_count,
         recent_pair_counts={player_ids: recent_match_count},
-        recent_game_count=recent_game_count,
         regional_strength_override=_team_regional_strength(
             roster_rows, regional_strength_map or {}
         ),
+        fatigue_override=average_fatigue,
     )
     return _LoadedTeam(entry=entry, issues=())
 
@@ -641,20 +660,24 @@ def _club_ids_by_player(
     return dict(club_ids_by_player_id)
 
 
-def _team_activity_counts_by_pair(
+def _load_historical_activity(
     session: Session,
     *,
+    player_ids: set[int],
     player_pairs: set[tuple[int, int]],
     source_batch: MonthlyBatch,
+    tournament_date: date,
     historical_cutoff: date,
     recent_pair_start: date,
-) -> dict[tuple[int, int], tuple[int, int, int]]:
-    if not player_pairs:
-        return {}
+    fatigue_config: FatigueBiasConfig | None,
+) -> _HistoricalActivity:
+    load_fatigue = fatigue_config is not None and fatigue_config.enabled
+    if not player_ids or (not player_pairs and not load_fatigue):
+        return _HistoricalActivity({}, {})
 
-    player_ids = {player_id for player_pair in player_pairs for player_id in player_pair}
-    match_sides: dict[int, tuple[int, date, list[int]]] = {}
-    match_ids: set[int] = set()
+    partnership_player_ids = {player_id for pair in player_pairs for player_id in pair}
+    match_sides: dict[int, tuple[date, list[int]]] = {}
+    match_dates_by_player: dict[int, dict[int, date]] = defaultdict(dict)
     for match_team_id, match_id, match_date, player_id in session.execute(
         select(
             MatchTeam.id,
@@ -669,44 +692,82 @@ def _team_activity_counts_by_pair(
             MonthlyBatch.generation_run_id == source_batch.generation_run_id,
             MonthlyBatch.batch_sequence <= source_batch.batch_sequence,
             Match.match_date < historical_cutoff,
-            MatchTeamPlayer.player_id.in_(set(player_ids)),
+            MatchTeamPlayer.player_id.in_(player_ids if load_fatigue else partnership_player_ids),
         )
     ):
-        match_ids.add(match_id)
-        _, _, side_player_ids = match_sides.setdefault(
-            match_team_id, (match_id, match_date, [])
-        )
-        side_player_ids.append(player_id)
-
-    game_counts = (
-        dict(
-            session.execute(
-                select(MatchGame.match_id, func.count(MatchGame.id))
-                .where(MatchGame.match_id.in_(match_ids))
-                .group_by(MatchGame.match_id)
-            ).all()
-        )
-        if match_ids
-        else {}
-    )
+        if load_fatigue:
+            match_dates_by_player[player_id][match_id] = match_date
+        if player_id in partnership_player_ids:
+            _, side_player_ids = match_sides.setdefault(match_team_id, (match_date, []))
+            side_player_ids.append(player_id)
 
     counts_by_pair = {
-        player_pair: [0, 0, 0]
+        player_pair: [0, 0]
         for player_pair in player_pairs
     }
-    for match_id, match_date, side_player_ids in match_sides.values():
+    for match_date, side_player_ids in match_sides.values():
         player_pair = tuple(sorted(side_player_ids))
         if player_pair not in counts_by_pair:
             continue
         counts_by_pair[player_pair][0] += 1
         if match_date >= recent_pair_start:
             counts_by_pair[player_pair][1] += 1
-        counts_by_pair[player_pair][2] += int(game_counts.get(match_id, 0))
+    return _HistoricalActivity(
+        partnership_matches_by_pair={
+            pair: (counts[0], counts[1]) for pair, counts in counts_by_pair.items()
+        },
+        fatigue_by_player_id=(
+            _player_fatigue_adjustments(
+                session,
+                match_dates_by_player=match_dates_by_player,
+                tournament_date=tournament_date,
+                config=fatigue_config,
+            )
+            if fatigue_config is not None and match_dates_by_player
+            else {}
+        ),
+    )
 
-    return {
-        player_pair: (counts[0], counts[1], counts[2])
-        for player_pair, counts in counts_by_pair.items()
+
+def _player_fatigue_adjustments(
+    session: Session,
+    *,
+    match_dates_by_player: Mapping[int, Mapping[int, date]],
+    tournament_date: date,
+    config: FatigueBiasConfig,
+) -> dict[int, Decimal]:
+    match_ids = {
+        match_id for match_dates in match_dates_by_player.values() for match_id in match_dates
     }
+    game_counts = dict(
+        session.execute(
+            select(MatchGame.match_id, func.count(MatchGame.id))
+            .where(MatchGame.match_id.in_(match_ids))
+            .group_by(MatchGame.match_id)
+        ).all()
+    )
+    window_start = date.fromordinal(
+        max(date.min.toordinal(), tournament_date.toordinal() - config.window_days)
+    )
+    adjustments = {}
+    for player_id, match_dates in match_dates_by_player.items():
+        recent_game_count = 0
+        last_match_date = None
+        for match_id, match_date in match_dates.items():
+            game_count = game_counts.get(match_id, 0)
+            if not game_count:
+                continue
+            if match_date >= window_start:
+                recent_game_count += game_count
+            if last_match_date is None or match_date > last_match_date:
+                last_match_date = match_date
+        adjustments[player_id] = compute_workload_fatigue_adjustment(
+            recent_game_count,
+            match_date=tournament_date,
+            last_match_date=last_match_date,
+            config=config,
+        )
+    return adjustments
 
 
 def _team_region_name(

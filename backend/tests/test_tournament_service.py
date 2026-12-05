@@ -247,6 +247,12 @@ def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mod
             "matchmaking": {"rematch_penalty_window_days": 1},
             "hidden_performance_bias": {
                 "enabled": True,
+                "fatigue": {
+                    "window_days": 2,
+                    "points_per_recent_game": 3,
+                    "max_rating_penalty": 5,
+                    "recovery_days_threshold": 2,
+                },
                 "regional_strength": {"map": {"Texas": 12, "Ontario": 7}},
             },
         },
@@ -281,10 +287,11 @@ def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mod
     assert american_entry.average_rating == Decimal("1760")
     assert american_entry.team_total_prior_matches == 3
     assert american_entry.recent_pair_counts == {(101, 102): 1}
-    assert american_entry.recent_game_count == 4
+    assert american_entry.fatigue_override == Decimal("-5")
     assert american_entry.regional_strength_override == Decimal("12")
     assert canadian_entry.average_rating == Decimal("1525")
     assert canadian_entry.team_total_prior_matches == 0
+    assert canadian_entry.fatigue_override == Decimal("0")
     assert canadian_entry.regional_strength_override == Decimal("7")
 
 

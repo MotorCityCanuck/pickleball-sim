@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 
@@ -39,6 +39,7 @@ from app.tournament_simulation import (  # noqa: E402
     TeamSubmission,
     latest_completed_source_batch,
     load_validated_tournament_input,
+    validate_tournament_submission,
 )
 from app.tournament_simulation.eligibility import team_active_as_of  # noqa: E402
 
@@ -358,16 +359,16 @@ def test_validation_rejects_missing_rating(session):
 
 
 @pytest.mark.parametrize(
-    ("tournament_date", "average_rating", "matches", "recent_matches", "games"),
+    ("tournament_date", "average_rating", "matches", "recent_matches"),
     [
-        (date(2026, 1, 1), "1760", 3, 2, 4),
-        (date(2026, 1, 15), "1760", 3, 1, 4),
-        (date(2026, 2, 1), "1760", 3, 0, 4),
-        (date(2025, 12, 15), "1650", 1, 1, 1),
+        (date(2026, 1, 1), "1760", 3, 2),
+        (date(2026, 1, 15), "1760", 3, 1),
+        (date(2026, 2, 1), "1760", 3, 0),
+        (date(2025, 12, 15), "1650", 1, 1),
     ],
 )
 def test_tournament_roster_uses_exclusive_historical_snapshot(
-    session, tournament_date, average_rating, matches, recent_matches, games
+    session, tournament_date, average_rating, matches, recent_matches
 ):
     _seed_valid_team(session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700")))
     _seed_snapshot_history(session)
@@ -390,7 +391,6 @@ def test_tournament_roster_uses_exclusive_historical_snapshot(
     assert entry.average_rating == Decimal(average_rating)
     assert entry.team_total_prior_matches == matches
     assert entry.recent_pair_counts == {(101, 102): recent_matches}
-    assert entry.recent_game_count == games
 
 
 def test_recent_partnership_uses_exact_pair_across_historical_sides(session):
@@ -427,7 +427,97 @@ def test_recent_partnership_uses_exact_pair_across_historical_sides(session):
     entry, = result.divisions[0].entries
     assert entry.team_total_prior_matches == 3
     assert entry.recent_pair_counts == {(101, 102): 2}
-    assert entry.recent_game_count == 3
+
+
+@pytest.mark.parametrize(
+    ("tournament_date", "reverse_roster", "expected_fatigue"),
+    [
+        (date(2026, 1, 1), False, ("-5", "-15.5")),
+        (date(2026, 1, 1), True, ("-5", "-15.5")),
+        (date(2026, 1, 15), False, ("0", "0")),
+    ],
+)
+def test_tournament_snapshot_deduplicates_workload_and_averages_player_fatigue(
+    session, tournament_date, reverse_roster, expected_fatigue
+):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_valid_team(
+        session, team_id=20, player_ids=(103, 104), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_snapshot_history_for_fatigue(session)
+    if reverse_roster:
+        for membership_id in (101, 102, 201, 202):
+            membership = session.get(TeamMembership, membership_id)
+            membership.player_position = 3 - membership.player_position
+    session.flush()
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias.fatigue
+
+    result = load_validated_tournament_input(
+        session,
+        submissions=(
+            TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),
+            TeamSubmission(2, PortfolioSlot("US", "mens_doubles"), 20),
+        ),
+        source_batch_id=3,
+        tournament_date=tournament_date,
+        fatigue_config=config,
+    )
+
+    assert result.is_valid
+    assert tuple(entry.fatigue_override for entry in result.divisions[0].entries) == tuple(
+        Decimal(value) for value in expected_fatigue
+    )
+
+
+def _seed_snapshot_history_for_fatigue(session):
+    session.add(_generation_run(2))
+    session.add_all([
+        _batch(3, run_id=1, month=date(2025, 12, 1), sequence=3),
+        _batch(4, run_id=1, month=date(2026, 1, 1), sequence=4),
+        _batch(5, run_id=2, month=date(2025, 12, 1), sequence=3),
+    ])
+    rows = (
+        (date(2025, 12, 17), 3, 11, (101, 103), "league"),
+        (date(2025, 12, 18), 3, 2, (101, 103), "league"),
+        (date(2025, 12, 30), 3, 2, (101, 104), "tournament"),
+        (date(2025, 12, 30), 3, 1, (101, 103), "recreational"),
+        (date(2025, 12, 29), 3, 13, (102, 104), "league"),
+        (date(2025, 12, 31), 3, 0, (101, 102), "league"),
+        (date(2026, 1, 1), 3, 2, (101, 102), "league"),
+        (date(2025, 12, 31), 4, 10, (101, 103), "league"),
+        (date(2025, 12, 31), 5, 10, (101, 103), "league"),
+    )
+    for match_id, (match_date, batch_id, games, players, match_type) in enumerate(rows, start=1):
+        _add_snapshot_match(
+            session, match_id, match_date, batch_id, games, player_ids=players, match_type=match_type
+        )
+    # A player appears on both sides of match 3. Each persisted game counts once for that player.
+    session.add(MatchTeam(id=30, match_id=3, team_number=2, team_score=5, source_team_id=20))
+    session.add(MatchTeamPlayer(id=301, match_team_id=30, player_id=101, player_position=1))
+
+
+def test_interactive_validation_does_not_query_player_workload(session):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_snapshot_history(session)
+    statements = []
+
+    def capture_query(_connection, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(session.get_bind(), "before_cursor_execute", capture_query)
+    issues = validate_tournament_submission(
+        session,
+        submission=TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),
+        source_batch_id=3,
+        tournament_date=date(2026, 1, 1),
+    )
+
+    assert not issues
+    assert all("match_games" not in statement for statement in statements)
 
 
 @pytest.mark.parametrize(
@@ -502,9 +592,10 @@ def _seed_snapshot_history(session):
 
 
 def _add_snapshot_match(
-    session, match_id, match_date, batch_id, game_count, *, player_ids=(101, 102), source_team_id=10
+    session, match_id, match_date, batch_id, game_count, *,
+    player_ids=(101, 102), source_team_id=10, match_type="league",
 ):
-    session.add(Match(id=match_id, match_date=match_date, batch_id=batch_id, match_type="league"))
+    session.add(Match(id=match_id, match_date=match_date, batch_id=batch_id, match_type=match_type))
     session.add(MatchTeam(
         id=match_id, match_id=match_id, team_number=1, team_score=11, source_team_id=source_team_id,
     ))
@@ -515,7 +606,7 @@ def _add_snapshot_match(
         ))
     for number in range(1, game_count + 1):
         session.add(MatchGame(
-            id=match_id * 10 + number, match_id=match_id, game_number=number,
+            id=match_id * 100 + number, match_id=match_id, game_number=number,
             team_one_score=11, team_two_score=5, winning_team_number=1, target_score=11, win_by=2,
         ))
 
