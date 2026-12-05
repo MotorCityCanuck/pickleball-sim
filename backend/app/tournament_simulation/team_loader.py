@@ -129,6 +129,7 @@ def load_validated_tournament_input(
     source_batch_id: int | None = None,
     generation_run_id: int | None = None,
     regional_strength_map: Mapping[str, Decimal] | None = None,
+    recent_pair_window_days: int = 0,
 ) -> ValidatedTournamentInput:
     """Validate submissions and load runnable tournament divisions."""
     source_batch = _resolve_source_batch(
@@ -141,6 +142,7 @@ def load_validated_tournament_input(
         submissions=submissions,
         source_batch=source_batch,
         tournament_date=tournament_date,
+        recent_pair_window_days=recent_pair_window_days,
     )
 
     issues: list[SubmissionValidationIssue] = []
@@ -255,6 +257,7 @@ def _build_validation_context(
     submissions: tuple[TeamSubmission, ...],
     source_batch: MonthlyBatch,
     tournament_date: date,
+    recent_pair_window_days: int = 0,
 ) -> _ValidationContext:
     team_ids = {submission.team_id for submission in submissions}
     teams_by_id = (
@@ -284,6 +287,9 @@ def _build_validation_context(
         if len(roster_rows) == 2
     }
     historical_cutoff = min(source_month_boundary(source_batch.batch_month), tournament_date)
+    recent_pair_start = date.fromordinal(
+        max(date.min.toordinal(), tournament_date.toordinal() - recent_pair_window_days)
+    )
     return _ValidationContext(
         source_batch=source_batch,
         tournament_date=tournament_date,
@@ -310,6 +316,7 @@ def _build_validation_context(
             player_pairs=player_pairs,
             source_batch=source_batch,
             historical_cutoff=historical_cutoff,
+            recent_pair_start=recent_pair_start,
         ),
     )
 
@@ -640,14 +647,15 @@ def _team_activity_counts_by_pair(
     player_pairs: set[tuple[int, int]],
     source_batch: MonthlyBatch,
     historical_cutoff: date,
+    recent_pair_start: date,
 ) -> dict[tuple[int, int], tuple[int, int, int]]:
     if not player_pairs:
         return {}
 
     player_ids = {player_id for player_pair in player_pairs for player_id in player_pair}
-    rows: dict[int, dict[str, object]] = {}
+    match_sides: dict[int, tuple[int, date, list[int]]] = {}
     match_ids: set[int] = set()
-    for match_team_id, match_id, _match_date, player_id in session.execute(
+    for match_team_id, match_id, match_date, player_id in session.execute(
         select(
             MatchTeam.id,
             Match.id,
@@ -665,14 +673,10 @@ def _team_activity_counts_by_pair(
         )
     ):
         match_ids.add(match_id)
-        row = rows.setdefault(
-            match_team_id,
-            {
-                "match_id": match_id,
-                "player_ids": [],
-            },
+        _, _, side_player_ids = match_sides.setdefault(
+            match_team_id, (match_id, match_date, [])
         )
-        row["player_ids"].append(player_id)
+        side_player_ids.append(player_id)
 
     game_counts = (
         dict(
@@ -690,13 +694,14 @@ def _team_activity_counts_by_pair(
         player_pair: [0, 0, 0]
         for player_pair in player_pairs
     }
-    for row in rows.values():
-        player_pair = tuple(sorted(row["player_ids"]))
+    for match_id, match_date, side_player_ids in match_sides.values():
+        player_pair = tuple(sorted(side_player_ids))
         if player_pair not in counts_by_pair:
             continue
         counts_by_pair[player_pair][0] += 1
-        counts_by_pair[player_pair][1] += 1
-        counts_by_pair[player_pair][2] += int(game_counts.get(row["match_id"], 0))
+        if match_date >= recent_pair_start:
+            counts_by_pair[player_pair][1] += 1
+        counts_by_pair[player_pair][2] += int(game_counts.get(match_id, 0))
 
     return {
         player_pair: (counts[0], counts[1], counts[2])

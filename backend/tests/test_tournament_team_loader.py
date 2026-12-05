@@ -1,4 +1,5 @@
 """Tests for tournament submission validation and team loading."""
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +14,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.generators.hidden_performance_bias import compute_partnership_affinity_adjustment  # noqa: E402
+from app.generators.hidden_performance_bias import (  # noqa: E402
+    compute_experience_adjustment,
+    compute_partnership_affinity_adjustment,
+)
 from app.generators.matches import MatchGenerationConfig  # noqa: E402
 from app.models import (  # noqa: E402
     ClubMembership,
@@ -354,15 +358,16 @@ def test_validation_rejects_missing_rating(session):
 
 
 @pytest.mark.parametrize(
-    ("tournament_date", "average_rating", "matches", "games"),
+    ("tournament_date", "average_rating", "matches", "recent_matches", "games"),
     [
-        (date(2026, 1, 1), "1760", 3, 4),
-        (date(2026, 2, 1), "1760", 3, 4),
-        (date(2025, 12, 15), "1650", 1, 1),
+        (date(2026, 1, 1), "1760", 3, 2, 4),
+        (date(2026, 1, 15), "1760", 3, 1, 4),
+        (date(2026, 2, 1), "1760", 3, 0, 4),
+        (date(2025, 12, 15), "1650", 1, 1, 1),
     ],
 )
 def test_tournament_roster_uses_exclusive_historical_snapshot(
-    session, tournament_date, average_rating, matches, games
+    session, tournament_date, average_rating, matches, recent_matches, games
 ):
     _seed_valid_team(session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700")))
     _seed_snapshot_history(session)
@@ -377,14 +382,97 @@ def test_tournament_roster_uses_exclusive_historical_snapshot(
         ),
         source_batch_id=3,
         tournament_date=tournament_date,
+        recent_pair_window_days=30,
     )
 
     assert result.is_valid
     entry, = result.divisions[0].entries
     assert entry.average_rating == Decimal(average_rating)
     assert entry.team_total_prior_matches == matches
-    assert entry.recent_pair_counts == {(101, 102): matches}
+    assert entry.recent_pair_counts == {(101, 102): recent_matches}
     assert entry.recent_game_count == games
+
+
+def test_recent_partnership_uses_exact_pair_across_historical_sides(session):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_valid_team(
+        session, team_id=20, player_ids=(103, 104), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    session.add(_batch(3, run_id=1, month=date(2025, 12, 1), sequence=3))
+    _add_snapshot_match(session, 1, date(2025, 12, 1), 3, 1)
+    _add_snapshot_match(
+        session, 2, date(2025, 12, 2), 3, 1, player_ids=(102, 101), source_team_id=20
+    )
+    _add_snapshot_match(session, 3, date(2025, 12, 31), 3, 1)
+    _add_snapshot_match(session, 4, date(2026, 1, 1), 3, 1)
+    _add_snapshot_match(session, 5, date(2025, 12, 20), 3, 1, player_ids=(101, 103))
+    session.add(MatchTeam(id=6, match_id=5, team_number=2, team_score=5, source_team_id=20))
+    session.add_all([
+        MatchTeamPlayer(id=61, match_team_id=6, player_id=102, player_position=1),
+        MatchTeamPlayer(id=62, match_team_id=6, player_id=104, player_position=2),
+    ])
+    session.flush()
+
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=3,
+        tournament_date=date(2026, 1, 1),
+        recent_pair_window_days=30,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.team_total_prior_matches == 3
+    assert entry.recent_pair_counts == {(101, 102): 2}
+    assert entry.recent_game_count == 3
+
+
+@pytest.mark.parametrize(
+    ("cumulative", "has_recent_match", "expected_affinity"),
+    [
+        (0, False, "-10"),
+        (10, False, "8"),
+        (10, True, "13"),
+        (25, False, "12"),
+        (25, True, "17"),
+    ],
+)
+def test_recent_partnership_bonus_is_independent_of_cumulative_experience(
+    session, cumulative, has_recent_match, expected_affinity
+):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700")),
+        seed_clubs=False,
+    )
+    session.add(_batch(3, run_id=1, month=date(2025, 12, 1), sequence=3))
+    for match_id in range(1, cumulative + 1):
+        match_date = date(2025, 12, 2 if has_recent_match and match_id == 1 else 1)
+        _add_snapshot_match(session, match_id, match_date, 3, 1)
+    session.flush()
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=3,
+        tournament_date=date(2026, 1, 1),
+        recent_pair_window_days=30,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.team_total_prior_matches == cumulative
+    assert entry.recent_pair_counts == {(101, 102): int(has_recent_match)}
+    baseline = replace(entry, recent_pair_counts={(101, 102): cumulative})
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias
+    affinity = compute_partnership_affinity_adjustment(entry, {}, config.partnership_affinity)
+    assert affinity == Decimal(expected_affinity)
+    baseline_affinity = compute_partnership_affinity_adjustment(baseline, {}, config.partnership_affinity)
+    assert baseline_affinity - affinity == (5 if cumulative and not has_recent_match else 0)
+    assert compute_experience_adjustment(entry, entry, {}, config.experience) == (
+        compute_experience_adjustment(baseline, entry, {}, config.experience)
+    )
 
 
 def _seed_snapshot_history(session):
@@ -413,12 +501,14 @@ def _seed_snapshot_history(session):
     session.commit()
 
 
-def _add_snapshot_match(session, match_id, match_date, batch_id, game_count):
+def _add_snapshot_match(
+    session, match_id, match_date, batch_id, game_count, *, player_ids=(101, 102), source_team_id=10
+):
     session.add(Match(id=match_id, match_date=match_date, batch_id=batch_id, match_type="league"))
     session.add(MatchTeam(
-        id=match_id, match_id=match_id, team_number=1, team_score=11, source_team_id=10,
+        id=match_id, match_id=match_id, team_number=1, team_score=11, source_team_id=source_team_id,
     ))
-    for position, player_id in enumerate((101, 102), start=1):
+    for position, player_id in enumerate(player_ids, start=1):
         session.add(MatchTeamPlayer(
             id=match_id * 10 + position, match_team_id=match_id, player_id=player_id,
             player_position=position,

@@ -8,7 +8,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, select, func
+from sqlalchemy import create_engine, event, select, func
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
@@ -229,8 +229,10 @@ def _event_settings(*, enabled: bool) -> dict:
     }
 
 
-@pytest.mark.parametrize("mode", ("monte_carlo", "official"))
-def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mode):
+@pytest.mark.parametrize(
+    ("mode", "iterations"), (("monte_carlo", 1), ("monte_carlo", 5), ("official", 1))
+)
+def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mode, iterations):
     _seed_two_valid_teams(session)
     session.get(Region, 1).state_province_code = "TX"
     session.get(Region, 2).state_province_code = "ON"
@@ -242,6 +244,7 @@ def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mod
         source_batch_id=3,
         tournament_date=date(2026, 1, 1),
         config_snapshot={
+            "matchmaking": {"rematch_penalty_window_days": 1},
             "hidden_performance_bias": {
                 "enabled": True,
                 "regional_strength": {"map": {"Texas": 12, "Ontario": 7}},
@@ -250,24 +253,34 @@ def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mod
     )
     load = service_module.load_validated_tournament_input
     loaded_entries = []
+    activity_queries = []
 
     def capture_snapshot(*args, **kwargs):
         snapshot = load(*args, **kwargs)
         loaded_entries.extend(snapshot.divisions[0].entries)
         return snapshot
 
+    def capture_activity_query(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if "FROM match_teams " in statement:
+            activity_queries.append("match_teams")
+        elif "FROM match_games " in statement:
+            activity_queries.append("match_games")
+
     monkeypatch.setattr(service_module, "load_validated_tournament_input", capture_snapshot)
+    event.listen(session.get_bind(), "before_cursor_execute", capture_activity_query)
     if mode == "monte_carlo":
         start = service.run_monte_carlo(
-            event_id=creation.event.id, iterations=3, seed=22, session=session,
+            event_id=creation.event.id, iterations=iterations, seed=22, session=session,
         )
     else:
         start = service.run_official(event_id=creation.event.id, seed=22, session=session)
 
     assert start.simulation_run.status == "succeeded"
+    assert activity_queries == ["match_teams", "match_games"]
     american_entry, canadian_entry = loaded_entries
     assert american_entry.average_rating == Decimal("1760")
     assert american_entry.team_total_prior_matches == 3
+    assert american_entry.recent_pair_counts == {(101, 102): 1}
     assert american_entry.recent_game_count == 4
     assert american_entry.regional_strength_override == Decimal("12")
     assert canadian_entry.average_rating == Decimal("1525")

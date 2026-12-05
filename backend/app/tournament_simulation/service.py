@@ -344,6 +344,7 @@ class TournamentService:
         event_id: int,
         session: Session,
         regional_strength_map: Mapping[str, Decimal] | None = None,
+        recent_pair_window_days: int = 0,
     ) -> ValidatedTournamentInput:
         event = _event_or_raise(session, event_id)
         group_input_id_by_db_id = _group_input_id_by_db_id(session, event_id=event.id)
@@ -362,6 +363,7 @@ class TournamentService:
             source_batch_id=event.source_batch_id,
             generation_run_id=event.generation_run_id,
             regional_strength_map=regional_strength_map,
+            recent_pair_window_days=recent_pair_window_days,
         )
         _update_submission_validation_statuses(
             session,
@@ -452,6 +454,7 @@ class TournamentService:
                 event_id=event.id,
                 session=session,
                 regional_strength_map=regional_strength.strength_map,
+                recent_pair_window_days=simulation_config.game_config.rematch_penalty_window_days,
             )
             if not validation.is_valid:
                 raise ValueError("Tournament event has invalid submissions")
