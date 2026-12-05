@@ -275,6 +275,11 @@ def _region_strength(team: Any, config: Any) -> Decimal:
 
 
 def _has_shared_club(team: Any) -> bool:
+    # Tournament entries provide the result of intersecting active memberships.
+    has_shared_club = getattr(team, "has_shared_club", None)
+    if has_shared_club is not None:
+        return has_shared_club
+
     primary_club_ids = getattr(team, "primary_club_ids", frozenset()) or frozenset()
     if len(primary_club_ids) == 1:
         return True

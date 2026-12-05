@@ -84,7 +84,7 @@ class _ValidationContext:
     eligibility_by_team_id: dict[int, TeamEligibility]
     roster_rows_by_team_id: dict[int, tuple[dict[str, object], ...]]
     ratings_by_player_id: dict[int, Decimal]
-    club_memberships_by_player_id: dict[int, tuple[tuple[int, bool], ...]]
+    club_ids_by_player_id: dict[int, set[int]]
     activity_counts_by_pair: dict[tuple[int, int], tuple[int, int, int]]
 
 
@@ -289,7 +289,7 @@ def _build_validation_context(
             source_batch=source_batch,
             historical_cutoff=historical_cutoff,
         ),
-        club_memberships_by_player_id=_club_memberships_by_player(
+        club_ids_by_player_id=_club_ids_by_player(
             session,
             player_ids=player_ids,
             as_of=source_batch.batch_month,
@@ -417,10 +417,10 @@ def _load_team_entry(
     if issues:
         return _LoadedTeam(entry=None, issues=tuple(issues))
 
-    club_ids, primary_club_ids = _club_ids_for_players(
-        player_ids=player_ids,
-        memberships_by_player_id=validation_context.club_memberships_by_player_id,
-    )
+    first_player_id, second_player_id = player_ids
+    club_ids_by_player = validation_context.club_ids_by_player_id
+    first_club_ids = club_ids_by_player.get(first_player_id, set())
+    second_club_ids = club_ids_by_player.get(second_player_id, set())
     prior_match_count, recent_match_count, recent_game_count = (
         validation_context.activity_counts_by_pair.get(player_ids, (0, 0, 0))
     )
@@ -438,8 +438,7 @@ def _load_team_entry(
             as_of=validation_context.tournament_date,
         ),
         region_name=_team_region_name(roster_rows),
-        primary_club_ids=primary_club_ids,
-        club_ids=club_ids,
+        has_shared_club=bool(first_club_ids & second_club_ids),
         team_total_prior_matches=prior_match_count,
         recent_pair_counts={player_ids: recent_match_count},
         recent_game_count=recent_game_count,
@@ -594,46 +593,27 @@ def _latest_ratings_by_player(
     return latest
 
 
-def _club_memberships_by_player(
+def _club_ids_by_player(
     session: Session,
     *,
     player_ids: set[int],
     as_of: date,
-) -> dict[int, tuple[tuple[int, bool], ...]]:
+) -> dict[int, set[int]]:
     if not player_ids:
         return {}
-    memberships_by_player_id: dict[int, list[tuple[int, bool]]] = defaultdict(list)
-    for player_id, club_id, is_primary in session.execute(
+    club_ids_by_player_id: dict[int, set[int]] = defaultdict(set)
+    for player_id, club_id in session.execute(
         select(
             ClubMembership.player_id,
             ClubMembership.club_id,
-            ClubMembership.is_primary,
         ).where(
             ClubMembership.player_id.in_(player_ids),
             ClubMembership.start_date <= as_of,
             or_(ClubMembership.end_date.is_(None), ClubMembership.end_date > as_of),
         )
     ):
-        memberships_by_player_id[player_id].append((club_id, bool(is_primary)))
-    return {
-        player_id: tuple(memberships)
-        for player_id, memberships in memberships_by_player_id.items()
-    }
-
-
-def _club_ids_for_players(
-    *,
-    player_ids: tuple[int, ...],
-    memberships_by_player_id: dict[int, tuple[tuple[int, bool], ...]],
-) -> tuple[frozenset[int], frozenset[int]]:
-    club_ids: set[int] = set()
-    primary_club_ids: set[int] = set()
-    for player_id in player_ids:
-        for club_id, is_primary in memberships_by_player_id.get(player_id, ()):
-            club_ids.add(club_id)
-            if is_primary:
-                primary_club_ids.add(club_id)
-    return frozenset(club_ids), frozenset(primary_club_ids)
+        club_ids_by_player_id[player_id].add(club_id)
+    return dict(club_ids_by_player_id)
 
 
 def _team_activity_counts_by_pair(

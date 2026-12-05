@@ -13,6 +13,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.generators.hidden_performance_bias import compute_partnership_affinity_adjustment  # noqa: E402
+from app.generators.matches import MatchGenerationConfig  # noqa: E402
 from app.models import (  # noqa: E402
     ClubMembership,
     GenerationRun,
@@ -115,6 +117,94 @@ def test_load_validated_tournament_input_builds_divisions_and_collapses_duplicat
     assert entries[0].average_rating == Decimal("1650")
     assert entries[0].avg_age == Decimal("35.00")
     assert entries[0].region_name == "Austin"
+
+
+@pytest.mark.parametrize(
+    ("first_clubs", "second_clubs", "has_shared_club"),
+    [
+        ((), (), False),
+        (((1, True),), (), False),
+        (((1, True),), ((2, True),), False),
+        (((1, True),), ((1, True),), True),
+        (((1, False), (2, True)), ((1, False), (3, True)), True),
+        (((1, True), (2, False)), ((1, True), (3, False)), True),
+        (((1, False), (2, False)), ((1, False), (2, False)), True),
+    ],
+    ids=["none", "one-player", "different", "shared", "secondary", "extra", "multiple"],
+)
+def test_shared_club_bonus_requires_common_active_membership(
+    session, first_clubs, second_clubs, has_shared_club
+):
+    memberships = [
+        (player_id, club_id, is_primary, date(2025, 1, 1), None)
+        for player_id, clubs in ((101, first_clubs), (102, second_clubs))
+        for club_id, is_primary in clubs
+    ]
+    entry = _load_club_test_entry(session, memberships)
+    assert entry.has_shared_club is has_shared_club
+
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias.partnership_affinity
+    # With no match history the new-team penalty applies in both cases.
+    adjustment = compute_partnership_affinity_adjustment(entry, {}, config)
+    assert adjustment == Decimal("-5" if has_shared_club else "-10")
+
+
+@pytest.mark.parametrize(
+    ("start_date", "end_date", "has_shared_club"),
+    [
+        (date(2025, 2, 1), None, True),
+        (date(2025, 2, 2), None, False),
+        (date(2025, 1, 1), date(2025, 2, 1), False),
+        (date(2025, 1, 1), date(2025, 2, 2), True),
+    ],
+    ids=["starts-on-source-date", "starts-later", "ends-on-source-date", "ends-later"],
+)
+def test_shared_club_uses_source_batch_membership_boundaries(
+    session, start_date, end_date, has_shared_club
+):
+    entry = _load_club_test_entry(
+        session,
+        [
+            (101, 1, False, date(2025, 1, 1), None),
+            (102, 1, False, start_date, end_date),
+        ],
+    )
+    assert entry.has_shared_club is has_shared_club
+
+
+def _load_club_test_entry(session, memberships):
+    _seed_valid_team(
+        session,
+        team_id=10,
+        player_ids=(101, 102),
+        ratings=(Decimal("1600"), Decimal("1700")),
+        seed_clubs=False,
+    )
+    for membership_id, (player_id, club_id, is_primary, start_date, end_date) in enumerate(
+        memberships, start=1
+    ):
+        session.add(
+            ClubMembership(
+                id=membership_id,
+                player_id=player_id,
+                club_id=club_id,
+                membership_type="member",
+                start_date=start_date,
+                end_date=end_date,
+                is_primary=is_primary,
+                generation_run_id=1,
+            )
+        )
+    session.flush()
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=2,
+        tournament_date=date(2025, 3, 15),
+    )
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    return entry
 
 
 def test_validate_submissions_returns_field_specific_issues(session):
@@ -339,6 +429,7 @@ def _seed_valid_team(
     team_type: str = "mens_doubles",
     team_status: str = "active",
     lifecycle_event: bool = True,
+    seed_clubs: bool = True,
 ) -> None:
     if session.get(GenerationRun, 1) is None:
         session.add(_generation_run(1))
@@ -400,17 +491,18 @@ def _seed_valid_team(
                 joined_date=date(2025, 1, 1),
             )
         )
-        session.add(
-            ClubMembership(
-                id=team_id * 10 + index,
-                player_id=player_id,
-                club_id=1,
-                membership_type="member",
-                start_date=date(2025, 1, 1),
-                is_primary=True,
-                generation_run_id=1,
+        if seed_clubs:
+            session.add(
+                ClubMembership(
+                    id=team_id * 10 + index,
+                    player_id=player_id,
+                    club_id=1,
+                    membership_type="member",
+                    start_date=date(2025, 1, 1),
+                    is_primary=True,
+                    generation_run_id=1,
+                )
             )
-        )
         rating = ratings[index - 1]
         if rating is not None:
             session.add(

@@ -5,6 +5,8 @@ from decimal import Decimal
 from pathlib import Path
 import sys
 
+import pytest
+
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -202,6 +204,27 @@ def test_partnership_affinity_applies_history_and_cap():
     )
 
     assert adjustment == Decimal("22")
+
+
+@pytest.mark.parametrize(
+    ("primary_club_ids", "club_ids", "expected"),
+    [
+        ({1}, {1, 2}, "-5"),
+        (set(), {1}, "-5"),
+        ({1, 2}, {1, 2}, "-10"),
+        (set(), set(), "-10"),
+    ],
+)
+def test_partnership_affinity_keeps_historical_club_fallback(
+    primary_club_ids, club_ids, expected
+):
+    team = BiasTeam(
+        primary_club_ids=frozenset(primary_club_ids),
+        club_ids=frozenset(club_ids),
+    )
+    config = hidden_config().partnership_affinity
+
+    assert compute_partnership_affinity_adjustment(team, {}, config) == Decimal(expected)
 
 
 def test_partnership_affinity_new_team_penalty():
