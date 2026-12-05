@@ -20,6 +20,7 @@ if str(BACKEND_DIR) not in sys.path:
 from app.models import (  # noqa: E402
     JobStatus,
     MonthlyBatch,
+    Region,
     TournamentDivisionResult,
     TournamentEvent,
     TournamentGroupResult,
@@ -231,10 +232,21 @@ def _event_settings(*, enabled: bool) -> dict:
 @pytest.mark.parametrize("mode", ("monte_carlo", "official"))
 def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mode):
     _seed_two_valid_teams(session)
+    session.get(Region, 1).state_province_code = "TX"
+    session.get(Region, 2).state_province_code = "ON"
     _seed_snapshot_history(session)
     service = TournamentService()
     creation = _create_event(
-        service, session, source_batch_id=3, tournament_date=date(2026, 1, 1)
+        service,
+        session,
+        source_batch_id=3,
+        tournament_date=date(2026, 1, 1),
+        config_snapshot={
+            "hidden_performance_bias": {
+                "enabled": True,
+                "regional_strength": {"map": {"Texas": 12, "Ontario": 7}},
+            },
+        },
     )
     load = service_module.load_validated_tournament_input
     loaded_entries = []
@@ -247,7 +259,7 @@ def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mod
     monkeypatch.setattr(service_module, "load_validated_tournament_input", capture_snapshot)
     if mode == "monte_carlo":
         start = service.run_monte_carlo(
-            event_id=creation.event.id, iterations=1, seed=22, session=session,
+            event_id=creation.event.id, iterations=3, seed=22, session=session,
         )
     else:
         start = service.run_official(event_id=creation.event.id, seed=22, session=session)
@@ -257,8 +269,10 @@ def test_tournament_execution_loads_completed_snapshot(session, monkeypatch, mod
     assert american_entry.average_rating == Decimal("1760")
     assert american_entry.team_total_prior_matches == 3
     assert american_entry.recent_game_count == 4
+    assert american_entry.regional_strength_override == Decimal("12")
     assert canadian_entry.average_rating == Decimal("1525")
     assert canadian_entry.team_total_prior_matches == 0
+    assert canadian_entry.regional_strength_override == Decimal("7")
 
 
 def test_monte_carlo_run_persists_aggregate_results_and_summary(session):

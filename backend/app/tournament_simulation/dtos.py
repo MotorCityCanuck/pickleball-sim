@@ -39,6 +39,7 @@ class TournamentTeamEntry:
     team_total_prior_matches: int = 0
     recent_pair_counts: dict[tuple[int, int], int] = field(default_factory=dict)
     recent_game_count: int = 0
+    regional_strength_override: Decimal = Decimal("0")
 
 
 @dataclass(frozen=True)

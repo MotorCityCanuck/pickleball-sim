@@ -267,6 +267,10 @@ def _has_recovered(
 
 
 def _region_strength(team: Any, config: Any) -> Decimal:
+    regional_strength_override = getattr(team, "regional_strength_override", None)
+    if regional_strength_override is not None:
+        return regional_strength_override
+
     region_name = getattr(team, "region_name", None)
     if region_name is None:
         return ZERO

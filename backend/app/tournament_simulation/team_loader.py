@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from calendar import monthrange
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -33,6 +34,14 @@ from .eligibility import (
     team_active_as_of,
 )
 from .round_robin import build_division_from_submissions
+
+
+_REGIONAL_STRENGTH_KEYS = {
+    ("US", "TX"): "Texas",
+    ("US", "AZ"): "Arizona",
+    ("US", "FL"): "Florida",
+    ("CA", "ON"): "Ontario",
+}
 
 
 @dataclass(frozen=True)
@@ -119,6 +128,7 @@ def load_validated_tournament_input(
     tournament_date: date,
     source_batch_id: int | None = None,
     generation_run_id: int | None = None,
+    regional_strength_map: Mapping[str, Decimal] | None = None,
 ) -> ValidatedTournamentInput:
     """Validate submissions and load runnable tournament divisions."""
     source_batch = _resolve_source_batch(
@@ -139,6 +149,7 @@ def load_validated_tournament_input(
         loaded = _load_team_entry(
             submission=submission,
             validation_context=validation_context,
+            regional_strength_map=regional_strength_map,
         )
         issues.extend(loaded.issues)
         if loaded.entry is not None:
@@ -307,6 +318,7 @@ def _load_team_entry(
     *,
     submission: TeamSubmission,
     validation_context: _ValidationContext,
+    regional_strength_map: Mapping[str, Decimal] | None = None,
 ) -> _LoadedTeam:
     source_batch = validation_context.source_batch
     team = validation_context.teams_by_id.get(submission.team_id)
@@ -442,6 +454,9 @@ def _load_team_entry(
         team_total_prior_matches=prior_match_count,
         recent_pair_counts={player_ids: recent_match_count},
         recent_game_count=recent_game_count,
+        regional_strength_override=_team_regional_strength(
+            roster_rows, regional_strength_map or {}
+        ),
     )
     return _LoadedTeam(entry=entry, issues=())
 
@@ -522,6 +537,7 @@ def _active_roster_rows_by_team(
         home_region_id,
         country_code,
         region_name,
+        state_province_code,
     ) in session.execute(
         select(
             TeamMembership.team_id,
@@ -531,6 +547,7 @@ def _active_roster_rows_by_team(
             Player.home_region_id,
             Region.country_code,
             Region.region_name,
+            Region.state_province_code,
         )
         .join(Player, Player.id == TeamMembership.player_id)
         .join(Region, Region.id == Player.home_region_id)
@@ -554,6 +571,7 @@ def _active_roster_rows_by_team(
                 "home_region_id": home_region_id,
                 "country_code": country_code,
                 "region_name": region_name,
+                "state_province_code": state_province_code,
             }
         )
     return {
@@ -693,6 +711,20 @@ def _team_region_name(
         return None
     region_name = roster_rows[0]["region_name"]
     return None if region_name is None else str(region_name)
+
+
+def _team_regional_strength(
+    roster_rows: tuple[dict[str, object], ...],
+    strength_map: Mapping[str, Decimal],
+) -> Decimal:
+    total = Decimal("0")
+    for row in roster_rows:
+        key = _REGIONAL_STRENGTH_KEYS.get(
+            (row["country_code"], row["state_province_code"])
+        )
+        if key is not None:
+            total += strength_map.get(key, Decimal("0"))
+    return total / 2
 
 
 def _average_age(birth_dates: list[date], *, as_of: date) -> Decimal | None:

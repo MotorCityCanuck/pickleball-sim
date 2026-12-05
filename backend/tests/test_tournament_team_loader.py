@@ -120,6 +120,76 @@ def test_load_validated_tournament_input_builds_divisions_and_collapses_duplicat
 
 
 @pytest.mark.parametrize(
+    ("country_code", "first_state", "second_state", "missing_key", "expected"),
+    [
+        ("US", "TX", "TX", None, "10"),
+        ("US", "AZ", "AZ", None, "8"),
+        ("US", "FL", "FL", None, "15"),
+        ("CA", "ON", "ON", None, "4"),
+        ("US", "TX", "FL", None, "12.5"),
+        ("US", "FL", "TX", None, "12.5"),
+        ("US", "AZ", "CA", None, "4"),
+        ("US", "WA", "ON", None, "0"),
+        ("CA", "TX", "QC", None, "0"),
+        ("US", "TX", None, None, "5"),
+        ("US", "TX", "FL", "Florida", "5"),
+    ],
+)
+def test_tournament_team_regional_strength(
+    session, country_code, first_state, second_state, missing_key, expected
+):
+    _seed_valid_team(
+        session,
+        team_id=10,
+        player_ids=(101, 102),
+        ratings=(Decimal("1600"), Decimal("1700")),
+        country_code=country_code,
+    )
+    for player_id, state in ((101, first_state), (102, second_state)):
+        session.add(
+            Region(
+                id=player_id,
+                region_name=f"Test metro {player_id}",
+                country_code=country_code,
+                state_province_code=state,
+            )
+        )
+        session.get(Player, player_id).home_region_id = player_id
+    session.flush()
+
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias.regional_strength
+    strength_map = {key: value for key, value in config.strength_map.items() if key != missing_key}
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot(country_code, "mens_doubles"), 10),),
+        source_batch_id=2,
+        tournament_date=date(2025, 3, 15),
+        regional_strength_map=strength_map,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.regional_strength_override == Decimal(expected)
+
+
+def test_missing_home_region_preserves_roster_validation(session):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    session.get(Player, 102).home_region_id = None
+    session.flush()
+
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=2,
+        tournament_date=date(2025, 3, 15),
+    )
+
+    assert [issue.code for issue in result.issues] == ["invalid_roster"]
+
+
+@pytest.mark.parametrize(
     ("first_clubs", "second_clubs", "has_shared_club"),
     [
         ((), (), False),

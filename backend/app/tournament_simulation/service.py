@@ -1,6 +1,7 @@
 """Service layer for tournament event and simulation workflows."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -342,6 +343,7 @@ class TournamentService:
         *,
         event_id: int,
         session: Session,
+        regional_strength_map: Mapping[str, Decimal] | None = None,
     ) -> ValidatedTournamentInput:
         event = _event_or_raise(session, event_id)
         group_input_id_by_db_id = _group_input_id_by_db_id(session, event_id=event.id)
@@ -359,6 +361,7 @@ class TournamentService:
             tournament_date=event.tournament_date,
             source_batch_id=event.source_batch_id,
             generation_run_id=event.generation_run_id,
+            regional_strength_map=regional_strength_map,
         )
         _update_submission_validation_statuses(
             session,
@@ -440,14 +443,19 @@ class TournamentService:
             _mark_run_running(simulation_run, job_status)
             event.status = "running"
             session.commit()
-            validation = self._validate_event(event_id=event.id, session=session)
-            if not validation.is_valid:
-                raise ValueError("Tournament event has invalid submissions")
-
             simulation_config = _simulation_config(
                 event=event,
                 seed=int(simulation_run.seed or 1),
             )
+            regional_strength = simulation_config.hidden_bias_config.regional_strength
+            validation = self._validate_event(
+                event_id=event.id,
+                session=session,
+                regional_strength_map=regional_strength.strength_map,
+            )
+            if not validation.is_valid:
+                raise ValueError("Tournament event has invalid submissions")
+
             scoring_config = _scoring_config(event.config_snapshot)
             if simulation_run.run_type == "monte_carlo":
                 group_db_id_by_input_id = _group_db_id_by_input_id(

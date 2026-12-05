@@ -24,6 +24,7 @@ from app.generators.hidden_performance_bias import (  # noqa: E402
     compute_region_strength_adjustment,
 )
 from app.generators.matches import MatchGenerationConfig  # noqa: E402
+from app.tournament_simulation.dtos import TournamentTeamEntry  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -188,6 +189,38 @@ def test_regional_strength_respects_cap():
     )
 
     assert adjustment == Decimal("20")
+
+
+@pytest.mark.parametrize(
+    ("team_strength", "expected"),
+    [("0", "-4"), ("12.5", "8.5"), ("40", "20")],
+)
+def test_tournament_regional_strength_overrides_use_relative_adjustment(team_strength, expected):
+    config = hidden_config({"enabled": True})
+    team = TournamentTeamEntry(
+        1, "US", "mens_doubles", Decimal("1600"),
+        avg_age=Decimal("30"), region_name="Florida", team_total_prior_matches=30,
+        regional_strength_override=Decimal(team_strength),
+    )
+    opponent = TournamentTeamEntry(
+        2, "CA", "mens_doubles", Decimal("1600"),
+        avg_age=Decimal("55"), regional_strength_override=Decimal("4"),
+    )
+
+    breakdown = compute_hidden_team_adjustment_breakdown(team, opponent, {}, config)
+    assert breakdown.regional_strength == Decimal(expected)
+    assert compute_region_strength_adjustment(opponent, team, config.regional_strength) == -Decimal(expected)
+    if team_strength == "40":
+        assert breakdown.total_before_cap > Decimal("50")
+        assert breakdown.total == Decimal("50")
+
+
+def test_tournament_team_without_regional_inputs_uses_zero():
+    config = hidden_config().regional_strength
+    tournament_team = TournamentTeamEntry(1, "US", "mens_doubles", Decimal("1600"), region_name="Florida")
+    historical_team = BiasTeam(region_name="Florida")
+
+    assert compute_region_strength_adjustment(tournament_team, historical_team, config) == Decimal("-15")
 
 
 def test_partnership_affinity_applies_history_and_cap():
