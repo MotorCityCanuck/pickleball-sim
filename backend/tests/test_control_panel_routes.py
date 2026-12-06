@@ -1,5 +1,6 @@
 """Route tests for the read-only control panel shell."""
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 import asyncio
@@ -1207,6 +1208,8 @@ def test_control_panel_shell_renders_tabs_and_initial_content(session_factory):
     assert "/control/tournaments/monte-carlo/start" in routes
     assert "/control/partials/overall-progress" in routes
     assert "Simulation Control Panel" in body
+    assert '<script src="/static/vendor/htmx/htmx-2.0.4.min.js"></script>' in body
+    assert "unpkg.com/htmx" not in body
     assert "Seed Data Config" in body
     assert "Player and Match Config" in body
     assert "Instrumentation" in body
@@ -1232,6 +1235,19 @@ def test_control_panel_shell_renders_tabs_and_initial_content(session_factory):
     assert 'document.body.addEventListener("htmx:afterSwap"' in body
     assert 'document.body.addEventListener("htmx:beforeRequest"' in body
     assert "Read only config" in body
+
+
+def test_control_panel_static_mount_resolves_the_pinned_htmx_asset():
+    app = create_app()
+    asset = "vendor/htmx/htmx-2.0.4.min.js"
+    mount = next(route for route in app.routes if route.name == "static")
+
+    assert app.url_path_for("static", path=asset) == f"/static/{asset}"
+    path, metadata = mount.app.lookup_path(asset)
+    assert metadata is not None
+    assert sha256(Path(path).read_bytes()).hexdigest() == (
+        "e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447"
+    )
 
 
 def test_control_panel_partials_render_run_status_batch_table_and_progress(session_factory):
