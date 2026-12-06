@@ -4,9 +4,7 @@ from __future__ import annotations
 import random
 
 from app.generators.games import simulate_match_games
-from app.generators.match_outcome_probabilities import (
-    tournament_hidden_adjusted_win_probability,
-)
+from app.generators.match_outcome_probabilities import hidden_adjusted_win_probability
 
 from .config import TournamentSimulationConfig
 from .dtos import TournamentMatchResult, TournamentTeamEntry
@@ -20,11 +18,12 @@ def simulate_tournament_match(
     config: TournamentSimulationConfig,
 ) -> TournamentMatchResult:
     """Simulate one tournament match without persistence."""
-    probability = tournament_hidden_adjusted_win_probability(
+    probability = hidden_adjusted_win_probability(
         team_one,
         team_two,
         match_date=config.match_date,
         hidden_bias_config=config.hidden_bias_config,
+        apply_hidden_bias=config.hidden_bias_config.enabled,
         rng=rng,
     )
     games = simulate_match_games(

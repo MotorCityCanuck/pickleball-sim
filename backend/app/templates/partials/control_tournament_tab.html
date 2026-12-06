@@ -55,23 +55,19 @@
                 {{ tournament_save_error }}
             </div>
         {% endif %}
-        {% if tournament_monte_carlo_message %}
-            <div style="border:1px solid #b7dfc2; background:#edf8f0; color:#1f5f30; border-radius:8px; padding:10px 12px;">
-                {{ tournament_monte_carlo_message }}
-            </div>
-        {% endif %}
-        {% if tournament_monte_carlo_error %}
-            <div style="border:1px solid #f1b2ad; background:#fef3f2; color:#8f1d18; border-radius:8px; padding:10px 12px;">
-                {{ tournament_monte_carlo_error }}
-            </div>
-        {% endif %}
-
+        <style>
+            #tournament-submission-form [data-validation-state="neutral"] { border-color:#d6d9df; }
+            #tournament-submission-form [data-validation-state="valid"] { border-color:#248347; }
+            #tournament-submission-form [data-validation-state="invalid"] { border-color:#b42318; }
+            #tournament-submission-form [data-field-validation-message]:empty { display:none; }
+        </style>
         <form
             id="tournament-submission-form"
             class="panel-section state-card-ready"
             hx-post="/control/tournaments/submissions/save"
             hx-target="#control-tab-content"
             hx-swap="innerHTML"
+            hx-sync="this:replace"
             onsubmit="return window.serializeTournamentSubmissionForm(this)"
             style="display:grid; gap:16px;"
         >
@@ -152,6 +148,8 @@
                                 {% set field_key = 'group_' ~ group_index ~ '_' ~ slot.country_code ~ '_' ~ slot.division %}
                                 {% set field_value = tournament_form_state.team_ids.get(field_key, '') %}
                                 {% set field_issues = tournament_issue_map.get(field_key, ()) %}
+                                {% set field_validated = tournament_form_state.get('team_validation', {}).get(field_key) == 'valid' %}
+                                {% set saved_field_error = tournament_form_state.get('team_validation_errors', {}).get(field_key, '') %}
                                 {% include "partials/tournament_team_input_field.html" %}
                             {% endfor %}
                         </div>
@@ -218,6 +216,7 @@
                 form.dataset.tournamentUiBound = "true";
 
                 const dirtyShell = document.getElementById("tournament-team-grid-shell");
+                const startsDirty = dirtyShell?.dataset.tournamentDirty === "true";
                 const saveStatus = document.getElementById("tournament-save-status");
                 const saveButton = document.getElementById("tournament-save-button");
                 const groupCountInput = document.getElementById("tournament-group-count");
@@ -265,13 +264,21 @@
                     setSimulationLockState(isDirty);
                 }
 
-                function setSimulationLockState(isLocked) {
+                function setSimulationLockState(isDirty) {
+                    const officialControls = document.querySelector("[data-tournament-official-controls]");
+                    const officialDirty = document.getElementById("tournament-official-dirty");
+                    if (officialControls) {
+                        officialControls.disabled = isDirty || officialControls.dataset.officialActive === "true";
+                    }
+                    if (officialDirty) {
+                        officialDirty.hidden = !isDirty;
+                    }
                     const simulationPanel = document.getElementById("tournament-monte-carlo-panel");
+                    const isLocked = isDirty || simulationPanel?.dataset.savedReady !== "true";
                     const simulationBadge = document.getElementById("tournament-monte-carlo-badge");
                     const simulationControls = document.querySelectorAll("[data-tournament-monte-carlo-control='true']");
                     const simulationMessage = document.getElementById("tournament-monte-carlo-lock-message");
                     const resultsPanel = document.getElementById("tournament-results-panel");
-                    const resultsBadge = document.getElementById("tournament-results-badge");
                     const resultsContent = document.getElementById("tournament-results-content");
                     const resultsStaleMessage = document.getElementById("tournament-results-stale-message");
                     if (!simulationPanel || !simulationBadge || simulationControls.length === 0) {
@@ -287,39 +294,29 @@
                     simulationBadge.style.background = isLocked ? "#fef3f2" : "#edf8f0";
                     simulationBadge.style.color = isLocked ? "#8f1d18" : "#1f5f30";
                     simulationControls.forEach((control) => {
-                        control.disabled = isLocked;
-                        if (control instanceof HTMLButtonElement) {
+                        const isButton = control instanceof HTMLButtonElement;
+                        control.disabled = isLocked || (isButton && simulationPanel.dataset.monteActive === "true");
+                        if (isButton) {
                             control.style.borderColor = isLocked ? "#f1b2ad" : "#1857c2";
                             control.style.background = isLocked ? "#f6d3d1" : "#1857c2";
                             control.style.color = isLocked ? "#8f1d18" : "white";
-                            control.style.cursor = isLocked ? "not-allowed" : "pointer";
-                            control.style.opacity = isLocked ? "0.75" : "1";
+                            control.style.cursor = control.disabled ? "not-allowed" : "pointer";
+                            control.style.opacity = control.disabled ? "0.75" : "1";
                         }
                     });
                     if (simulationMessage) {
                         simulationMessage.style.display = isLocked ? "block" : "none";
                     }
                     if (resultsPanel) {
-                        resultsPanel.dataset.tournamentResultsStale = isLocked ? "true" : "false";
-                        resultsPanel.style.borderColor = isLocked ? "#f1b2ad" : "transparent";
-                        resultsPanel.style.background = isLocked ? "#fef3f2" : "transparent";
-                    }
-                    if (resultsBadge) {
-                        if (!resultsBadge.dataset.tournamentDefaultLabel) {
-                            resultsBadge.dataset.tournamentDefaultLabel = resultsBadge.textContent;
-                        }
-                        resultsBadge.textContent = isLocked
-                            ? "Revalidate submissions"
-                            : resultsBadge.dataset.tournamentDefaultLabel;
-                        resultsBadge.style.borderColor = isLocked ? "#f1b2ad" : "#b7dfc2";
-                        resultsBadge.style.background = isLocked ? "#fef3f2" : "#edf8f0";
-                        resultsBadge.style.color = isLocked ? "#8f1d18" : "#1f5f30";
+                        resultsPanel.dataset.tournamentResultsStale = isDirty ? "true" : "false";
+                        resultsPanel.style.borderColor = isDirty ? "#f1b2ad" : "transparent";
+                        resultsPanel.style.background = isDirty ? "#fef3f2" : "transparent";
                     }
                     if (resultsContent) {
-                        resultsContent.style.display = isLocked ? "none" : "grid";
+                        resultsContent.style.display = isDirty ? "none" : "grid";
                     }
                     if (resultsStaleMessage) {
-                        resultsStaleMessage.style.display = isLocked ? "block" : "none";
+                        resultsStaleMessage.style.display = isDirty ? "block" : "none";
                     }
                 }
 
@@ -331,6 +328,7 @@
                     if (
                         !target.closest("[data-tournament-team-id]") &&
                         !target.closest("[data-tournament-group-name]") &&
+                        !target.matches('[name="event_name"], [name="tournament_date"]') &&
                         target.id !== "tournament-group-count"
                     ) {
                         return;
@@ -338,10 +336,24 @@
                     if (target.id === "tournament-group-count") {
                         applyGroupCount();
                     }
-                    setDirtyState(true);
+                    if (event.type === "input" && target.matches("[data-tournament-team-id]")) {
+                        showFieldValidation(target, "neutral", "");
+                    }
+                    setDirtyState(startsDirty || Array.from(form.querySelectorAll(
+                        'input:not([type="hidden"]):enabled',
+                    )).some((input) => input.value !== input.defaultValue));
+                }
+
+                function showFieldValidation(field, state, message) {
+                    field.dataset.validationState = state;
+                    field.setAttribute("aria-invalid", String(state === "invalid"));
+                    field.closest(".tournament-team-field")
+                        .querySelector("[data-field-validation-message]").textContent = message;
                 }
 
                 function showSaveProgress() {
+                    setDirtyState(true);
+                    form.inert = true;
                     if (saveStatus) {
                         saveStatus.textContent = "Validation in progress.";
                         saveStatus.style.display = "block";
@@ -356,25 +368,47 @@
 
                 form.addEventListener("input", markDirtyFromInput);
                 form.addEventListener("change", markDirtyFromInput);
+                form.addEventListener("htmx:beforeSwap", (event) => {
+                    const target = event.detail.target;
+                    const field = target?.matches(".tournament-team-field")
+                        && target.querySelector("[data-tournament-team-id]");
+                    if (!field) {
+                        return;
+                    }
+                    const response = new DOMParser().parseFromString(event.detail.serverResponse, "text/html");
+                    const validated = response.querySelector("[data-tournament-team-id]");
+                    const checkedDate = event.detail.requestConfig?.parameters?.tournament_date;
+                    event.preventDefault();
+                    if (validated && validated.value === field.value.trim()
+                        && (!checkedDate || checkedDate === form.elements.tournament_date.value)) {
+                        showFieldValidation(field, validated.dataset.validationState,
+                            response.querySelector("[data-field-validation-message]").textContent);
+                    }
+                });
                 applyGroupCount();
                 const initialSimulationBadge = document.getElementById("tournament-monte-carlo-badge");
                 if (initialSimulationBadge && !initialSimulationBadge.dataset.tournamentEventLabel) {
                     initialSimulationBadge.dataset.tournamentEventLabel = initialSimulationBadge.textContent;
                 }
-                const initialResultsBadge = document.getElementById("tournament-results-badge");
-                if (initialResultsBadge && !initialResultsBadge.dataset.tournamentDefaultLabel) {
-                    initialResultsBadge.dataset.tournamentDefaultLabel = initialResultsBadge.textContent;
-                }
+                let resultsSelection;
+                document.body.addEventListener("htmx:beforeSwap", (event) => {
+                    if (!form.isConnected || event.detail.target?.id !== "tournament-simulation-panels") {
+                        return;
+                    }
+                    const mode = document.getElementById("tournament-results-mode");
+                    resultsSelection = mode && {value: mode.value, latest: mode.dataset.latestResultId};
+                });
                 form.addEventListener("htmx:beforeRequest", (event) => {
                     if (event.target !== form) {
                         return;
                     }
                     showSaveProgress();
                 });
-                form.addEventListener("htmx:responseError", (event) => {
+                form.addEventListener("htmx:afterRequest", (event) => {
                     if (event.target !== form) {
                         return;
                     }
+                    form.inert = false;
                     if (saveStatus) {
                         saveStatus.style.display = "none";
                     }
@@ -386,19 +420,23 @@
                     }
                 });
                 document.body.addEventListener("htmx:afterSwap", (event) => {
-                    if (!(event.target instanceof HTMLElement)) {
+                    if (!form.isConnected || !(event.target instanceof HTMLElement)) {
                         return;
                     }
-                    if (event.target.id !== "tournament-simulation-panels") {
+                    if (!["tournament-simulation-panels", "tournament-official-panel"].includes(event.target.id)) {
                         return;
                     }
                     const refreshedBadge = document.getElementById("tournament-monte-carlo-badge");
                     if (refreshedBadge && !refreshedBadge.dataset.tournamentEventLabel) {
                         refreshedBadge.dataset.tournamentEventLabel = refreshedBadge.textContent;
                     }
-                    const refreshedResultsBadge = document.getElementById("tournament-results-badge");
-                    if (refreshedResultsBadge && !refreshedResultsBadge.dataset.tournamentDefaultLabel) {
-                        refreshedResultsBadge.dataset.tournamentDefaultLabel = refreshedResultsBadge.textContent;
+                    if (event.target.id === "tournament-simulation-panels") {
+                        const mode = document.getElementById("tournament-results-mode");
+                        if (mode && resultsSelection?.latest === mode.dataset.latestResultId) {
+                            mode.value = resultsSelection.value;
+                            mode.dispatchEvent(new Event("change"));
+                        }
+                        resultsSelection = null;
                     }
                     setSimulationLockState(dirtyShell?.dataset.tournamentDirty === "true");
                 });

@@ -12,6 +12,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.core.default_configuration import DEFAULT_CONFIG_PAYLOAD  # noqa: E402
 from app.generators.matches import MatchGenerationConfig  # noqa: E402
+import app.tournament_simulation.monte_carlo as monte_carlo_module  # noqa: E402
 from app.tournament_simulation import (  # noqa: E402
     PortfolioSlot,
     TournamentDivision,
@@ -81,6 +82,47 @@ def test_monte_carlo_rejects_zero_iterations():
         assert "iterations must be at least 1" in str(exc)
     else:
         raise AssertionError("expected zero iterations to fail")
+
+
+def test_monte_carlo_tied_groups_use_iteration_seeds_without_changing_game_draws(monkeypatch):
+    divisions = (
+        TournamentDivision(
+            slot=PortfolioSlot("ALL", "mens"),
+            entries=(
+                _team(1, rating=Decimal("1700"), group_ids=(1, 2)),
+                _team(2, rating=Decimal("1600"), group_ids=(1, 2)),
+            ),
+        ),
+    )
+    config = _simulation_config(seed=1)
+    scoring = TournamentScoringConfig()
+    simulate = monte_carlo_module.simulate_division_round_robin
+    draw_trace = []
+
+    def capture_draws(division, *, config, rng):
+        initial_state = rng.getstate()
+        result = simulate(division, config=config, rng=rng)
+        draw_trace.append((initial_state, rng.getstate(), result))
+        return result
+
+    monkeypatch.setattr(monte_carlo_module, "simulate_division_round_robin", capture_draws)
+    ranked = run_monte_carlo(
+        divisions, simulation_config=config, scoring_config=scoring,
+        iterations=2, stable_group_ids={1: 249, 2: 333},
+    )
+    assert all(group.rank_distribution == {1: 1, 2: 1} for group in ranked.group_results)
+    ranked_draws = tuple(draw_trace)
+    draw_trace.clear()
+
+    def old_ranker(group_scores, *, seed, stable_group_ids):
+        return tuple(enumerate(sorted(group_scores, key=lambda score: (-score.score, score.group_id)), 1))
+
+    monkeypatch.setattr(monte_carlo_module, "rank_student_groups", old_ranker)
+    run_monte_carlo(
+        divisions, simulation_config=config, scoring_config=scoring,
+        iterations=2, stable_group_ids={1: 249, 2: 333},
+    )
+    assert tuple(draw_trace) == ranked_draws
 
 
 def test_monte_carlo_reports_intermediate_progress():

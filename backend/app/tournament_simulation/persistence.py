@@ -78,14 +78,26 @@ def replace_official_results(
     *,
     simulation_run: TournamentSimulationRun,
     division_results: tuple[DivisionResult, ...],
-    group_scores: tuple[StudentGroupScore, ...],
+    team_slots: dict[int, tuple[str, str]],
+    ranked_group_scores: tuple[tuple[int, StudentGroupScore], ...],
     group_db_id_by_input_id: dict[int, int],
 ) -> None:
     """Persist official division, team, group, match, and game outputs."""
+    for division_result in division_results:
+        for standing in division_result.standings:
+            team_slot = team_slots.get(standing.team_id)
+            country_code = None if team_slot is None else team_slot[0]
+            if not country_code:
+                raise ValueError(f"Missing verified country for team {standing.team_id}")
+            if country_code not in ("US", "CA"):
+                raise ValueError(
+                    f"Invalid verified country {country_code!r} for team {standing.team_id}"
+                )
+
     _delete_official_results(session, simulation_run_id=simulation_run.id)
     match_number = 1
     for division_result in division_results:
-        champion = division_result.standings[0] if division_result.standings else None
+        champions = [standing.team_id for standing in division_result.standings if standing.rank == 1]
         session.add(
             TournamentDivisionResult(
                 simulation_run_id=simulation_run.id,
@@ -94,7 +106,7 @@ def replace_official_results(
                 iteration_count=1,
                 unique_team_count=len(division_result.standings),
                 match_count=len(division_result.matches),
-                champion_team_id=None if champion is None else champion.team_id,
+                champion_team_id=champions[0] if len(champions) == 1 else None,
                 summary_payload={
                     "standings": [
                         {
@@ -114,7 +126,7 @@ def replace_official_results(
             session.add(
                 TournamentTeamResult(
                     simulation_run_id=simulation_run.id,
-                    slot_country_code=division_result.slot.country_code,
+                    slot_country_code=team_slots[standing.team_id][0],
                     slot_division=division_result.slot.division,
                     team_id=standing.team_id,
                     final_rank=standing.rank,
@@ -159,10 +171,7 @@ def replace_official_results(
                 )
             match_number += 1
 
-    for rank, group_score in enumerate(
-        sorted(group_scores, key=lambda score: (-score.score, score.group_id)),
-        start=1,
-    ):
+    for rank, group_score in ranked_group_scores:
         session.add(
             TournamentGroupResult(
                 simulation_run_id=simulation_run.id,
@@ -181,14 +190,17 @@ def latest_run_summary(
     session: Session,
     *,
     event_id: int,
+    run_type: str | None = None,
+    completed_only: bool = False,
 ) -> dict[str, Any] | None:
     """Return a compact latest-result summary for one event."""
-    run = session.execute(
-        select(TournamentSimulationRun)
-        .where(TournamentSimulationRun.event_id == event_id)
-        .order_by(TournamentSimulationRun.id.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    statement = select(TournamentSimulationRun).where(TournamentSimulationRun.event_id == event_id)
+    if run_type is not None:
+        statement = statement.where(TournamentSimulationRun.run_type == run_type)
+    if completed_only:
+        statement = statement.where(TournamentSimulationRun.status == "succeeded")
+        statement = statement.order_by(TournamentSimulationRun.completed_at.desc().nulls_last())
+    run = session.scalar(statement.order_by(TournamentSimulationRun.id.desc()).limit(1))
     if run is None:
         return None
 
@@ -211,6 +223,10 @@ def latest_run_summary(
         "simulation_run_id": run.id,
         "run_type": run.run_type,
         "status": run.status,
+        "seed": run.seed,
+        "iteration_count": run.iteration_count,
+        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
+        "error_message": run.error_message,
         "team_results": [
             {
                 "team_id": row.team_id,
@@ -222,6 +238,10 @@ def latest_run_summary(
                 "win_percentage": _decimal_or_none(row.win_percentage),
                 "final_rank": row.final_rank,
                 "match_wins": row.match_wins,
+                "match_losses": row.match_losses,
+                "games_won": row.games_won,
+                "games_lost": row.games_lost,
+                "point_differential": row.point_differential,
             }
             for row in team_rows
         ],
@@ -233,6 +253,10 @@ def latest_run_summary(
                 "average_rank": _decimal_or_none(row.average_rank),
                 "final_rank": row.final_rank,
                 "rank_distribution": row.rank_distribution,
+                "champion_count": row.champion_count,
+                "runner_up_count": row.runner_up_count,
+                "top_four_count": row.top_four_count,
+                "match_wins": row.match_wins,
             }
             for row in group_rows
         ],

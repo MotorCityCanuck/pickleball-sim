@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 
 from .dtos import TeamStanding, TournamentMatchResult, TournamentTeamEntry
 
@@ -30,9 +29,8 @@ def summarize_standings(
     *,
     entries: tuple[TournamentTeamEntry, ...],
     matches: tuple[TournamentMatchResult, ...],
-    seed: int,
 ) -> tuple[TeamStanding, ...]:
-    """Return ranked standings using configured deterministic tie-breaks."""
+    """Return sporting standings using standard competition ranks."""
     mutable = {entry.id: _MutableStanding(team=entry) for entry in entries}
     for match in matches:
         team_one = mutable[match.team_one_id]
@@ -54,60 +52,62 @@ def summarize_standings(
         team_two.points_for += match.team_two_points
         team_two.points_against += match.team_one_points
 
-    ordered_ids = _rank_team_ids(tuple(mutable.values()), matches, seed)
-    return tuple(
-        _to_standing(rank=index + 1, mutable=mutable[team_id])
-        for index, team_id in enumerate(ordered_ids)
-    )
+    standings = []
+    rank = 1
+    for tied in _rank_groups(tuple(mutable.values()), matches):
+        standings.extend(_to_standing(rank=rank, mutable=standing) for standing in tied)
+        rank += len(tied)
+    return tuple(standings)
 
 
-def _rank_team_ids(
+def _rank_groups(
     standings: tuple[_MutableStanding, ...],
     matches: tuple[TournamentMatchResult, ...],
-    seed: int,
-) -> tuple[int, ...]:
+) -> tuple[tuple[_MutableStanding, ...], ...]:
     buckets: dict[int, list[_MutableStanding]] = {}
     for standing in standings:
         buckets.setdefault(standing.match_wins, []).append(standing)
 
-    ordered: list[int] = []
-    for match_wins in sorted(buckets.keys(), reverse=True):
-        ordered.extend(_break_tie(tuple(buckets[match_wins]), matches, seed))
-    return tuple(ordered)
+    return tuple(
+        tied
+        for match_wins in sorted(buckets, reverse=True)
+        for tied in _break_tie(tuple(buckets[match_wins]), matches)
+    )
 
 
 def _break_tie(
     tied: tuple[_MutableStanding, ...],
     matches: tuple[TournamentMatchResult, ...],
-    seed: int,
-) -> tuple[int, ...]:
+) -> tuple[tuple[_MutableStanding, ...], ...]:
     if len(tied) == 1:
-        return (tied[0].team.id,)
+        return (tied,)
 
-    tied_ids = {standing.team.id for standing in tied}
-    head_to_head_wins = {team_id: 0 for team_id in tied_ids}
+    head_to_head_wins = {standing.team.id: 0 for standing in tied}
+    tied_matches = []
     for match in matches:
-        if match.team_one_id in tied_ids and match.team_two_id in tied_ids:
+        if match.team_one_id in head_to_head_wins and match.team_two_id in head_to_head_wins:
             head_to_head_wins[match.winning_team_id] += 1
+            tied_matches.append(match)
 
-    return tuple(
-        standing.team.id
-        for standing in sorted(
-            tied,
-            key=lambda standing: (
-                -head_to_head_wins[standing.team.id],
-                -standing.game_differential,
-                -standing.point_differential,
-                _seeded_tiebreak_token(standing.team.id, seed),
-                standing.team.id,
-            ),
-        )
+    criteria = (
+        lambda standing: head_to_head_wins[standing.team.id],
+        lambda standing: standing.game_differential,
+        lambda standing: standing.point_differential,
     )
+    for criterion in criteria:
+        buckets: dict[int, list[_MutableStanding]] = {}
+        for standing in tied:
+            buckets.setdefault(criterion(standing), []).append(standing)
+        if len(buckets) > 1:
+            # Restart head-to-head within each smaller bucket. Never recurse on an unchanged group.
+            subgroup_matches = tuple(tied_matches)
+            return tuple(
+                subgroup
+                for value in sorted(buckets, reverse=True)
+                for subgroup in _break_tie(tuple(buckets[value]), subgroup_matches)
+            )
 
-
-def _seeded_tiebreak_token(team_id: int, seed: int) -> str:
-    value = f"{seed}:{team_id}".encode("ascii")
-    return hashlib.sha256(value).hexdigest()
+    return (tuple(sorted(tied, key=lambda standing: standing.team.id)),)
 
 
 def _to_standing(*, rank: int, mutable: _MutableStanding) -> TeamStanding:

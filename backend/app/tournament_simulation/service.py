@@ -1,6 +1,7 @@
 """Service layer for tournament event and simulation workflows."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.default_configuration import DEFAULT_CONFIG_PAYLOAD
 from app.db.session import SessionLocal, session_scope
-from app.generators.matches import MatchGenerationConfig
+from app.generators.matches import FatigueBiasConfig, MatchGenerationConfig
 from app.models import (
     JobStatus,
     TournamentEvent,
@@ -33,7 +34,7 @@ from .persistence import (
 )
 from .monte_carlo import run_monte_carlo
 from .round_robin_simulator import simulate_division_round_robin
-from .student_scoring import score_student_groups
+from .student_scoring import rank_student_groups, score_student_groups
 from .team_loader import (
     SubmissionValidationIssue,
     TeamSubmission,
@@ -229,12 +230,14 @@ class TournamentService:
         *,
         event_id: int,
         session: Session | None = None,
+        run_type: str | None = None,
+        completed_only: bool = False,
     ) -> dict[str, Any] | None:
         """Fetch compact latest summary for one event."""
         if session is not None:
-            return latest_run_summary(session, event_id=event_id)
+            return latest_run_summary(session, event_id=event_id, run_type=run_type, completed_only=completed_only)
         with session_scope() as active_session:
-            return latest_run_summary(active_session, event_id=event_id)
+            return latest_run_summary(active_session, event_id=event_id, run_type=run_type, completed_only=completed_only)
 
     def official_match_detail(
         self,
@@ -340,6 +343,9 @@ class TournamentService:
         *,
         event_id: int,
         session: Session,
+        regional_strength_map: Mapping[str, Decimal] | None = None,
+        recent_pair_window_days: int = 0,
+        fatigue_config: FatigueBiasConfig | None = None,
     ) -> ValidatedTournamentInput:
         event = _event_or_raise(session, event_id)
         group_input_id_by_db_id = _group_input_id_by_db_id(session, event_id=event.id)
@@ -357,6 +363,9 @@ class TournamentService:
             tournament_date=event.tournament_date,
             source_batch_id=event.source_batch_id,
             generation_run_id=event.generation_run_id,
+            regional_strength_map=regional_strength_map,
+            recent_pair_window_days=recent_pair_window_days,
+            fatigue_config=fatigue_config,
         )
         _update_submission_validation_statuses(
             session,
@@ -379,7 +388,22 @@ class TournamentService:
         iterations: int,
         session: Session,
     ) -> TournamentRunStart:
-        event = _event_or_raise(session, event_id)
+        if run_type == "official":
+            # Serialize official registration for the event across requests.
+            event = session.get(TournamentEvent, event_id, with_for_update=True)
+            if event is None:
+                raise ValueError(f"Tournament event {event_id} does not exist")
+            active_run_id = session.scalar(
+                select(TournamentSimulationRun.id).where(
+                    TournamentSimulationRun.event_id == event_id,
+                    TournamentSimulationRun.run_type == "official",
+                    TournamentSimulationRun.status.in_(("pending", "running")),
+                ).limit(1)
+            )
+            if active_run_id is not None:
+                raise ValueError(f"Official run {active_run_id} is already in progress.")
+        else:
+            event = _event_or_raise(session, event_id)
         if iterations < 1:
             raise ValueError("iterations must be at least 1")
         job_status = JobStatus(
@@ -423,25 +447,33 @@ class TournamentService:
             _mark_run_running(simulation_run, job_status)
             event.status = "running"
             session.commit()
-            validation = self._validate_event(event_id=event.id, session=session)
-            if not validation.is_valid:
-                raise ValueError("Tournament event has invalid submissions")
-
             simulation_config = _simulation_config(
                 event=event,
                 seed=int(simulation_run.seed or 1),
             )
+            hidden_bias = simulation_config.hidden_bias_config
+            validation = self._validate_event(
+                event_id=event.id,
+                session=session,
+                regional_strength_map=hidden_bias.regional_strength.strength_map,
+                recent_pair_window_days=simulation_config.game_config.rematch_penalty_window_days,
+                fatigue_config=hidden_bias.fatigue if hidden_bias.enabled else None,
+            )
+            if not validation.is_valid:
+                raise ValueError("Tournament event has invalid submissions")
+
             scoring_config = _scoring_config(event.config_snapshot)
+            group_db_id_by_input_id = _group_db_id_by_input_id(
+                session,
+                event_id=event.id,
+            )
             if simulation_run.run_type == "monte_carlo":
-                group_db_id_by_input_id = _group_db_id_by_input_id(
-                    session,
-                    event_id=event.id,
-                )
                 result = run_monte_carlo(
                     validation.divisions,
                     simulation_config=simulation_config,
                     scoring_config=scoring_config,
                     iterations=int(simulation_run.iteration_count or 1),
+                    stable_group_ids=group_db_id_by_input_id,
                     progress_callback=lambda completed, total: _update_monte_carlo_progress(
                         session,
                         simulation_run=simulation_run,
@@ -461,11 +493,7 @@ class TournamentService:
                     group_db_id_by_input_id=group_db_id_by_input_id,
                 )
             elif simulation_run.run_type == "official":
-                group_db_id_by_input_id = _group_db_id_by_input_id(
-                    session,
-                    event_id=event.id,
-                )
-                rng = random.Random(int(simulation_run.seed or 1))
+                rng = random.Random(simulation_config.seed)
                 division_results = tuple(
                     simulate_division_round_robin(
                         division,
@@ -478,11 +506,17 @@ class TournamentService:
                     division_results,
                     config=scoring_config,
                 )
+                ranked_group_scores = rank_student_groups(
+                    group_scores,
+                    seed=simulation_config.seed,
+                    stable_group_ids=group_db_id_by_input_id,
+                )
                 replace_official_results(
                     session,
                     simulation_run=simulation_run,
                     division_results=division_results,
-                    group_scores=group_scores,
+                    team_slots=_team_slots(validation),
+                    ranked_group_scores=ranked_group_scores,
                     group_db_id_by_input_id=group_db_id_by_input_id,
                 )
             else:

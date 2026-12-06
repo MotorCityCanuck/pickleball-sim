@@ -6,6 +6,8 @@ from pathlib import Path
 import random
 import sys
 
+import pytest
+
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -22,6 +24,7 @@ from app.tournament_simulation import (  # noqa: E402
     round_robin_pairings,
     simulate_division_round_robin,
 )
+from app.tournament_simulation.match_simulator import simulate_tournament_match  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -80,17 +83,24 @@ def test_build_division_rejects_team_for_wrong_slot():
         raise AssertionError("expected wrong-slot submission to fail")
 
 
-def test_simulate_division_round_robin_is_deterministic_for_fixed_seed():
+@pytest.mark.parametrize("bias_enabled", (False, True))
+def test_simulate_division_round_robin_is_deterministic_for_fixed_seed(bias_enabled):
     division = TournamentDivision(
         slot=PortfolioSlot(country_code="US", division="mens"),
         entries=tuple(_team(team_id, average_rating=Decimal(1500 + team_id)) for team_id in [1, 2, 3]),
     )
-    config = _simulation_config(seed=22)
+    config = _simulation_config(seed=22, bias_enabled=bias_enabled)
+    reference_rng = random.Random(config.seed)
+    expected_matches = tuple(
+        simulate_tournament_match(reference_rng, team_one=one, team_two=two, config=config)
+        for one, two in round_robin_pairings(division.entries)
+    )
+    round_robin_rng = random.Random(config.seed)
 
     first = simulate_division_round_robin(
         division,
         config=config,
-        rng=random.Random(config.seed),
+        rng=round_robin_rng,
     )
     second = simulate_division_round_robin(
         division,
@@ -99,17 +109,19 @@ def test_simulate_division_round_robin_is_deterministic_for_fixed_seed():
     )
 
     assert first == second
+    assert first.matches == expected_matches
+    assert round_robin_rng.getstate() == reference_rng.getstate()
     assert len(first.matches) == 3
     assert [standing.rank for standing in first.standings] == [1, 2, 3]
-    assert all(match.probability.applied_hidden_bias for match in first.matches)
+    assert all(match.probability.applied_hidden_bias is bias_enabled for match in first.matches)
 
 
-def _simulation_config(*, seed: int) -> TournamentSimulationConfig:
+def _simulation_config(*, seed: int, bias_enabled: bool) -> TournamentSimulationConfig:
     payload = {
         **DEFAULT_CONFIG_PAYLOAD,
         "hidden_performance_bias": {
             **DEFAULT_CONFIG_PAYLOAD["hidden_performance_bias"],
-            "enabled": False,
+            "enabled": bias_enabled,
             "age_advantage": {
                 **DEFAULT_CONFIG_PAYLOAD["hidden_performance_bias"]["age_advantage"],
                 "enabled": True,

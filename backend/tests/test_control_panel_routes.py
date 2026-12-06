@@ -1,5 +1,6 @@
 """Route tests for the read-only control panel shell."""
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 import asyncio
@@ -8,7 +9,7 @@ import re
 import sys
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from starlette.requests import Request
@@ -26,6 +27,8 @@ from app.database_migration import (  # noqa: E402
 )
 from app.exports.student_dataset.service import StudentDatasetExportService  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.models import TournamentEvent, TournamentSubmission  # noqa: E402
+from app.tournament_simulation import TournamentService  # noqa: E402
 from app.web.routes import get_configuration_lifecycle  # noqa: E402
 import app.web.routes as routes_module  # noqa: E402
 from app.web.control_panel_queries import ControlPanelQueries  # noqa: E402
@@ -1171,6 +1174,12 @@ def _full_tournament_payload_json() -> str:
     )
 
 
+def _tournament_team_input(body: str, field_key: str) -> str:
+    field = re.search(rf'<input\b[^>]*\bname="{re.escape(field_key)}"[^>]*>', body)
+    assert field is not None
+    return field.group()
+
+
 def test_control_panel_shell_renders_tabs_and_initial_content(session_factory):
     _seed_snapshot_state(session_factory)
     app = create_app()
@@ -1199,6 +1208,8 @@ def test_control_panel_shell_renders_tabs_and_initial_content(session_factory):
     assert "/control/tournaments/monte-carlo/start" in routes
     assert "/control/partials/overall-progress" in routes
     assert "Simulation Control Panel" in body
+    assert '<script src="/static/vendor/htmx/htmx-2.0.4.min.js"></script>' in body
+    assert "unpkg.com/htmx" not in body
     assert "Seed Data Config" in body
     assert "Player and Match Config" in body
     assert "Instrumentation" in body
@@ -1224,6 +1235,19 @@ def test_control_panel_shell_renders_tabs_and_initial_content(session_factory):
     assert 'document.body.addEventListener("htmx:afterSwap"' in body
     assert 'document.body.addEventListener("htmx:beforeRequest"' in body
     assert "Read only config" in body
+
+
+def test_control_panel_static_mount_resolves_the_pinned_htmx_asset():
+    app = create_app()
+    asset = "vendor/htmx/htmx-2.0.4.min.js"
+    mount = next(route for route in app.routes if route.name == "static")
+
+    assert app.url_path_for("static", path=asset) == f"/static/{asset}"
+    path, metadata = mount.app.lookup_path(asset)
+    assert metadata is not None
+    assert sha256(Path(path).read_bytes()).hexdigest() == (
+        "e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447"
+    )
 
 
 def test_control_panel_partials_render_run_status_batch_table_and_progress(session_factory):
@@ -1510,17 +1534,23 @@ def test_tournament_partial_renders_ready_state_for_completed_generation(session
     assert 'name="group_1_CA_mens_doubles"' in body
     assert 'hx-include="closest .tournament-team-field, #tournament-submission-form [name=' in body
     assert "field_key,group_index,country_code,division" in body
-    assert 'hx-sync="closest form:replace"' in body
+    form = re.search(r'<form\b[^>]*\bid="tournament-submission-form"[^>]*>', body)
+    assert form is not None
+    assert 'hx-sync="this:replace"' in form.group()
+    active_field = _tournament_team_input(body, "group_1_CA_mens_doubles")
+    assert 'hx-sync="closest form:abort"' in active_field
+    assert 'data-validation-state="neutral"' in active_field
+    assert re.search(r"\sdisabled\b", active_field) is None
     assert 'data-tournament-group-card="3"' in body
-    assert 'data-tournament-team-id="group_6_US_mixed_doubles"' in body
-    assert 'disabled' in body
+    assert re.search(r"\sdisabled\b", _tournament_team_input(body, "group_6_US_mixed_doubles"))
     assert 'value="39134"' not in body
     assert 'value="34722"' not in body
     assert "serializeTournamentSubmissionForm" in body
     assert "Simulation controls" in body
     assert "Save and validate submissions" in body
     assert 'id="tournament-monte-carlo-panel"' in body
-    assert 'data-tournament-locked="false"' in body
+    assert 'data-saved-ready="false"' in body
+    assert 'id="tournament-monte-carlo-button"' not in body
 
 
 def test_tournament_partial_renders_monte_carlo_controls_for_saved_event(session_factory):
@@ -1552,26 +1582,28 @@ def test_tournament_partial_renders_monte_carlo_controls_for_saved_event(session
     assert 'value="9001"' in body
     assert 'value="9002"' in body
     assert 'value="39134"' not in body
-    assert "Tournament summary" in body
-    assert "Championship and Medal Probabilities" in body
-    assert "Team 9001" in body
-    assert "Student Group" in body
-    assert "Group 1, Group 2" in body
-    assert body.index("Team 9001") < body.index("Team 9002")
-    assert "42.0%" in body
-    assert "78.0%" in body
-    assert "#fff6d6" in body
-    assert "#e5e7eb" in body
-    assert "#f6e3d3" in body
-    assert "Student Leaderboard" in body
-    assert "Student Group Scoring Outcome" in body
-    assert 'id="tournament-results-content"' in body
     assert 'data-tournament-results-stale="false"' in body
-    assert "31.250" in body
-    assert body.index("Group 1") < body.index("Group 2")
-    assert "Aggregate score 31.250 | Avg rank 1.400" in body
-    assert "Duplicate-Team Credit" in body
-    assert "Team 9001 in CA mens doubles credits 2 groups: Group 1, Group 2." in body
+    assert 'id="tournament-results-content" style="display:grid' in body
+    assert 'id="tournament-results-mode"' in body
+    assert 'data-results-mode="official" hidden' in body
+    results = body.split('data-results-mode="monte_carlo"', 1)[1]
+    assert "Monte Carlo simulation estimates" in results
+    assert "Teams 5 · Matches per run 10" in results
+    assert "Teams 4 · Matches per run 6" in results
+    assert "Shared team credit" in results
+    assert "Team 9001 · CA · Men’s doubles · 2 groups: Group 1, Group 2" in results
+    probabilities = results.split('aria-label="Championship and medal probabilities"', 1)[1].split("</table>", 1)[0]
+    assert probabilities.index("Team 9001") < probabilities.index("Team 9002")
+    team_row = re.search(r'<tr class="result-winner">\s*<th[^>]*>Team 9001\b.*?</tr>', probabilities, re.S)
+    assert team_row is not None
+    assert "Group 1, Group 2" in team_row.group()
+    assert "<td>42.0%</td>" in team_row.group()
+    assert "<td>78.0%</td>" in team_row.group()
+    leaderboard = results.split('aria-label="Consulting group leaderboard"', 1)[1].split("</table>", 1)[0]
+    assert leaderboard.index("Group 1") < leaderboard.index("Group 2")
+    assert re.search(r"Group 1</th>\s*<td>[^<]*</td>\s*<td>31\.250</td>\s*<td>1\.400</td>", leaderboard)
+    assert "Consulting group scoring details" in results
+    assert "Group 1 · Expected score 31.250 · Avg. rank 1.400" in results
 
 
 def test_tournament_running_monte_carlo_polling_is_pinned_to_event(session_factory):
@@ -1648,9 +1680,16 @@ def test_tournament_team_field_validation_shows_error_for_invalid_team_id(sessio
     body = response.body.decode()
     assert response.status_code == 200
     assert 'data-tournament-team-id="group_1_CA_mens_doubles"' in body
-    assert 'value="not-a-number"' in body
-    assert "Team ID must be a whole number." in body
-    assert "#b42318" in body
+    field = _tournament_team_input(body, "group_1_CA_mens_doubles")
+    assert 'value="not-a-number"' in field
+    assert 'data-validation-state="invalid"' in field
+    assert 'aria-invalid="true"' in field
+    assert 'aria-describedby="group_1_CA_mens_doubles-validation"' in field
+    assert re.search(
+        r'<span id="group_1_CA_mens_doubles-validation" data-field-validation-message aria-live="polite"'
+        r'[^>]*>Team ID must be a whole number\.</span>',
+        body,
+    )
 
 
 def test_tournament_team_field_validation_is_silent_for_valid_team(session_factory, monkeypatch):
@@ -1686,9 +1725,11 @@ def test_tournament_team_field_validation_is_silent_for_valid_team(session_facto
     body = response.body.decode()
     assert response.status_code == 200
     assert 'data-tournament-team-id="group_1_CA_mens_doubles"' in body
-    assert 'value="39134"' in body
-    assert "Team ID must be a whole number." not in body
-    assert "#b42318" not in body
+    field = _tournament_team_input(body, "group_1_CA_mens_doubles")
+    assert 'value="39134"' in field
+    assert 'data-validation-state="valid"' in field
+    assert 'aria-invalid="false"' in field
+    assert re.search(r"<span[^>]*data-field-validation-message[^>]*>\s*</span>", body)
 
 
 def test_tournament_monte_carlo_start_queues_background_run(session_factory):
@@ -1769,7 +1810,7 @@ def test_tournament_submission_save_renders_field_errors(session_factory, monkey
     assert 'data-tournament-dirty="true"' in body
 
 
-def test_tournament_submission_save_clears_saved_results_when_revalidation_is_required(
+def test_tournament_submission_save_hides_saved_results_when_revalidation_is_required(
     session_factory,
     monkeypatch,
 ):
@@ -1777,6 +1818,7 @@ def test_tournament_submission_save_clears_saved_results_when_revalidation_is_re
     app = create_app()
     routes = _route_map(app)
     slot = routes_module.PortfolioSlot(country_code="CA", division="mens_doubles")
+    fake_service = _FakeTournamentService()
 
     monkeypatch.setattr(
         routes_module,
@@ -1805,24 +1847,36 @@ def test_tournament_submission_save_clears_saved_results_when_revalidation_is_re
             tournament_payload_json=_full_tournament_payload_json(),
             session=session,
             queries=ControlPanelQueries(),
-            tournament_service=_FakeTournamentService(),
+            tournament_service=fake_service,
         )
     finally:
         session.close()
 
     body = response.body.decode()
     assert response.status_code == 200
+    assert "Team 999 does not exist." in body
+    assert 'data-tournament-dirty="true"' in body
+    assert 'data-tournament-locked="true"' in body
     assert 'data-tournament-results-stale="true"' in body
-    assert "Validate and save the updated team submissions before reviewing Monte Carlo results." in body
-    assert "Student Leaderboard" not in body
-    assert "Student Group Scoring Outcome" not in body
+    assert 'id="tournament-results-stale-message" style="display:block' in body
+    assert "Results are stale for these edits. Validate and save before running again." in body
+    assert 'id="tournament-results-content" style="display:none' in body
+    assert fake_service.created_event_name is None
+    assert fake_service.submission_count == 0
+    with session_factory() as saved_session:
+        assert saved_session.get(TournamentEvent, 301).status == "ready"
+        assert saved_session.execute(
+            text("SELECT status FROM tournament_simulation_runs WHERE id = 303")
+        ).scalar_one() == "succeeded"
+        assert saved_session.execute(
+            text("SELECT count(*) FROM tournament_group_results WHERE simulation_run_id = 303")
+        ).scalar_one() == 2
 
 
 def test_tournament_submission_save_persists_valid_event(session_factory, monkeypatch):
     _seed_completed_generation_state(session_factory)
     app = create_app()
     routes = _route_map(app)
-    fake_service = _FakeTournamentService()
 
     monkeypatch.setattr(
         routes_module,
@@ -1839,17 +1893,33 @@ def test_tournament_submission_save_persists_valid_event(session_factory, monkey
             tournament_payload_json=_full_tournament_payload_json(),
             session=session,
             queries=ControlPanelQueries(),
-            tournament_service=fake_service,
+            lifecycle=ConfigurationLifecycleService(),
+            tournament_service=TournamentService(),
         )
     finally:
         session.close()
 
     body = response.body.decode()
     assert response.status_code == 200
-    assert "Validation complete. Tournament event 777 saved." in body
+    with session_factory() as saved_session:
+        saved = saved_session.scalars(select(TournamentEvent)).one()
+        submissions = saved_session.scalars(
+            select(TournamentSubmission).where(TournamentSubmission.event_id == saved.id)
+        ).all()
+        assert (saved.event_name, str(saved.tournament_date), saved.status) == (
+            "Class Tournament", "2026-02-01", "ready",
+        )
+        assert {submission.team_id for submission in submissions} == set(range(100, 136))
+        assert len(submissions) == 36
+        assert all(submission.validation_status == "valid" for submission in submissions)
+        assert f"Validation complete. Tournament event {saved.id} saved." in body
+        assert f'name="event_id" value="{saved.id}"' in body
     assert 'data-tournament-dirty="false"' in body
-    assert fake_service.created_event_name == "Class Tournament"
-    assert fake_service.submission_count == 36
+    assert 'data-saved-ready="true"' in body
+    field = _tournament_team_input(body, "group_1_CA_mens_doubles")
+    assert 'value="100"' in field
+    assert 'data-validation-state="valid"' in field
+    assert re.search(r"\sdisabled\b", field) is None
 
 
 def test_tournament_submission_save_rejects_group_count_below_minimum(session_factory):

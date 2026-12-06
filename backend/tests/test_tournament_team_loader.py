@@ -1,11 +1,12 @@
 """Tests for tournament submission validation and team loading."""
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 import sys
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 
@@ -13,6 +14,11 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.generators.hidden_performance_bias import (  # noqa: E402
+    compute_experience_adjustment,
+    compute_partnership_affinity_adjustment,
+)
+from app.generators.matches import MatchGenerationConfig  # noqa: E402
 from app.models import (  # noqa: E402
     ClubMembership,
     GenerationRun,
@@ -33,6 +39,7 @@ from app.tournament_simulation import (  # noqa: E402
     TeamSubmission,
     latest_completed_source_batch,
     load_validated_tournament_input,
+    validate_tournament_submission,
 )
 from app.tournament_simulation.eligibility import team_active_as_of  # noqa: E402
 
@@ -117,6 +124,164 @@ def test_load_validated_tournament_input_builds_divisions_and_collapses_duplicat
     assert entries[0].region_name == "Austin"
 
 
+@pytest.mark.parametrize(
+    ("country_code", "first_state", "second_state", "missing_key", "expected"),
+    [
+        ("US", "TX", "TX", None, "10"),
+        ("US", "AZ", "AZ", None, "8"),
+        ("US", "FL", "FL", None, "15"),
+        ("CA", "ON", "ON", None, "4"),
+        ("US", "TX", "FL", None, "12.5"),
+        ("US", "FL", "TX", None, "12.5"),
+        ("US", "AZ", "CA", None, "4"),
+        ("US", "WA", "ON", None, "0"),
+        ("CA", "TX", "QC", None, "0"),
+        ("US", "TX", None, None, "5"),
+        ("US", "TX", "FL", "Florida", "5"),
+    ],
+)
+def test_tournament_team_regional_strength(
+    session, country_code, first_state, second_state, missing_key, expected
+):
+    _seed_valid_team(
+        session,
+        team_id=10,
+        player_ids=(101, 102),
+        ratings=(Decimal("1600"), Decimal("1700")),
+        country_code=country_code,
+    )
+    for player_id, state in ((101, first_state), (102, second_state)):
+        session.add(
+            Region(
+                id=player_id,
+                region_name=f"Test metro {player_id}",
+                country_code=country_code,
+                state_province_code=state,
+            )
+        )
+        session.get(Player, player_id).home_region_id = player_id
+    session.flush()
+
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias.regional_strength
+    strength_map = {key: value for key, value in config.strength_map.items() if key != missing_key}
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot(country_code, "mens_doubles"), 10),),
+        source_batch_id=2,
+        tournament_date=date(2025, 3, 15),
+        regional_strength_map=strength_map,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.regional_strength_override == Decimal(expected)
+
+
+def test_missing_home_region_preserves_roster_validation(session):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    session.get(Player, 102).home_region_id = None
+    session.flush()
+
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=2,
+        tournament_date=date(2025, 3, 15),
+    )
+
+    assert [issue.code for issue in result.issues] == ["invalid_roster"]
+
+
+@pytest.mark.parametrize(
+    ("first_clubs", "second_clubs", "has_shared_club"),
+    [
+        ((), (), False),
+        (((1, True),), (), False),
+        (((1, True),), ((2, True),), False),
+        (((1, True),), ((1, True),), True),
+        (((1, False), (2, True)), ((1, False), (3, True)), True),
+        (((1, True), (2, False)), ((1, True), (3, False)), True),
+        (((1, False), (2, False)), ((1, False), (2, False)), True),
+    ],
+    ids=["none", "one-player", "different", "shared", "secondary", "extra", "multiple"],
+)
+def test_shared_club_bonus_requires_common_active_membership(
+    session, first_clubs, second_clubs, has_shared_club
+):
+    memberships = [
+        (player_id, club_id, is_primary, date(2025, 1, 1), None)
+        for player_id, clubs in ((101, first_clubs), (102, second_clubs))
+        for club_id, is_primary in clubs
+    ]
+    entry = _load_club_test_entry(session, memberships)
+    assert entry.has_shared_club is has_shared_club
+
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias.partnership_affinity
+    # With no match history the new-team penalty applies in both cases.
+    adjustment = compute_partnership_affinity_adjustment(entry, {}, config)
+    assert adjustment == Decimal("-5" if has_shared_club else "-10")
+
+
+@pytest.mark.parametrize(
+    ("start_date", "end_date", "has_shared_club"),
+    [
+        (date(2025, 2, 1), None, True),
+        (date(2025, 2, 2), None, False),
+        (date(2025, 1, 1), date(2025, 2, 1), False),
+        (date(2025, 1, 1), date(2025, 2, 2), True),
+    ],
+    ids=["starts-on-source-date", "starts-later", "ends-on-source-date", "ends-later"],
+)
+def test_shared_club_uses_source_batch_membership_boundaries(
+    session, start_date, end_date, has_shared_club
+):
+    entry = _load_club_test_entry(
+        session,
+        [
+            (101, 1, False, date(2025, 1, 1), None),
+            (102, 1, False, start_date, end_date),
+        ],
+    )
+    assert entry.has_shared_club is has_shared_club
+
+
+def _load_club_test_entry(session, memberships):
+    _seed_valid_team(
+        session,
+        team_id=10,
+        player_ids=(101, 102),
+        ratings=(Decimal("1600"), Decimal("1700")),
+        seed_clubs=False,
+    )
+    for membership_id, (player_id, club_id, is_primary, start_date, end_date) in enumerate(
+        memberships, start=1
+    ):
+        session.add(
+            ClubMembership(
+                id=membership_id,
+                player_id=player_id,
+                club_id=club_id,
+                membership_type="member",
+                start_date=start_date,
+                end_date=end_date,
+                is_primary=is_primary,
+                generation_run_id=1,
+            )
+        )
+    session.flush()
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=2,
+        tournament_date=date(2025, 3, 15),
+    )
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    return entry
+
+
 def test_validate_submissions_returns_field_specific_issues(session):
     _seed_valid_team(
         session,
@@ -193,6 +358,259 @@ def test_validation_rejects_missing_rating(session):
     ]
 
 
+@pytest.mark.parametrize(
+    ("tournament_date", "average_rating", "matches", "recent_matches"),
+    [
+        (date(2026, 1, 1), "1760", 3, 2),
+        (date(2026, 1, 15), "1760", 3, 1),
+        (date(2026, 2, 1), "1760", 3, 0),
+        (date(2025, 12, 15), "1650", 1, 1),
+    ],
+)
+def test_tournament_roster_uses_exclusive_historical_snapshot(
+    session, tournament_date, average_rating, matches, recent_matches
+):
+    _seed_valid_team(session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700")))
+    _seed_snapshot_history(session)
+    result = load_validated_tournament_input(
+        session,
+        submissions=(
+            TeamSubmission(
+                group_id=1,
+                slot=PortfolioSlot(country_code="US", division="mens_doubles"),
+                team_id=10,
+            ),
+        ),
+        source_batch_id=3,
+        tournament_date=tournament_date,
+        recent_pair_window_days=30,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.average_rating == Decimal(average_rating)
+    assert entry.team_total_prior_matches == matches
+    assert entry.recent_pair_counts == {(101, 102): recent_matches}
+
+
+def test_recent_partnership_uses_exact_pair_across_historical_sides(session):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_valid_team(
+        session, team_id=20, player_ids=(103, 104), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    session.add(_batch(3, run_id=1, month=date(2025, 12, 1), sequence=3))
+    _add_snapshot_match(session, 1, date(2025, 12, 1), 3, 1)
+    _add_snapshot_match(
+        session, 2, date(2025, 12, 2), 3, 1, player_ids=(102, 101), source_team_id=20
+    )
+    _add_snapshot_match(session, 3, date(2025, 12, 31), 3, 1)
+    _add_snapshot_match(session, 4, date(2026, 1, 1), 3, 1)
+    _add_snapshot_match(session, 5, date(2025, 12, 20), 3, 1, player_ids=(101, 103))
+    session.add(MatchTeam(id=6, match_id=5, team_number=2, team_score=5, source_team_id=20))
+    session.add_all([
+        MatchTeamPlayer(id=61, match_team_id=6, player_id=102, player_position=1),
+        MatchTeamPlayer(id=62, match_team_id=6, player_id=104, player_position=2),
+    ])
+    session.flush()
+
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=3,
+        tournament_date=date(2026, 1, 1),
+        recent_pair_window_days=30,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.team_total_prior_matches == 3
+    assert entry.recent_pair_counts == {(101, 102): 2}
+
+
+@pytest.mark.parametrize(
+    ("tournament_date", "reverse_roster", "expected_fatigue"),
+    [
+        (date(2026, 1, 1), False, ("-5", "-15.5")),
+        (date(2026, 1, 1), True, ("-5", "-15.5")),
+        (date(2026, 1, 15), False, ("0", "0")),
+    ],
+)
+def test_tournament_snapshot_deduplicates_workload_and_averages_player_fatigue(
+    session, tournament_date, reverse_roster, expected_fatigue
+):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_valid_team(
+        session, team_id=20, player_ids=(103, 104), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_snapshot_history_for_fatigue(session)
+    if reverse_roster:
+        for membership_id in (101, 102, 201, 202):
+            membership = session.get(TeamMembership, membership_id)
+            membership.player_position = 3 - membership.player_position
+    session.flush()
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias.fatigue
+
+    result = load_validated_tournament_input(
+        session,
+        submissions=(
+            TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),
+            TeamSubmission(2, PortfolioSlot("US", "mens_doubles"), 20),
+        ),
+        source_batch_id=3,
+        tournament_date=tournament_date,
+        fatigue_config=config,
+    )
+
+    assert result.is_valid
+    assert tuple(entry.fatigue_override for entry in result.divisions[0].entries) == tuple(
+        Decimal(value) for value in expected_fatigue
+    )
+
+
+def _seed_snapshot_history_for_fatigue(session):
+    session.add(_generation_run(2))
+    session.add_all([
+        _batch(3, run_id=1, month=date(2025, 12, 1), sequence=3),
+        _batch(4, run_id=1, month=date(2026, 1, 1), sequence=4),
+        _batch(5, run_id=2, month=date(2025, 12, 1), sequence=3),
+    ])
+    rows = (
+        (date(2025, 12, 17), 3, 11, (101, 103), "league"),
+        (date(2025, 12, 18), 3, 2, (101, 103), "league"),
+        (date(2025, 12, 30), 3, 2, (101, 104), "tournament"),
+        (date(2025, 12, 30), 3, 1, (101, 103), "recreational"),
+        (date(2025, 12, 29), 3, 13, (102, 104), "league"),
+        (date(2025, 12, 31), 3, 0, (101, 102), "league"),
+        (date(2026, 1, 1), 3, 2, (101, 102), "league"),
+        (date(2025, 12, 31), 4, 10, (101, 103), "league"),
+        (date(2025, 12, 31), 5, 10, (101, 103), "league"),
+    )
+    for match_id, (match_date, batch_id, games, players, match_type) in enumerate(rows, start=1):
+        _add_snapshot_match(
+            session, match_id, match_date, batch_id, games, player_ids=players, match_type=match_type
+        )
+    # A player appears on both sides of match 3. Each persisted game counts once for that player.
+    session.add(MatchTeam(id=30, match_id=3, team_number=2, team_score=5, source_team_id=20))
+    session.add(MatchTeamPlayer(id=301, match_team_id=30, player_id=101, player_position=1))
+
+
+def test_interactive_validation_does_not_query_player_workload(session):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700"))
+    )
+    _seed_snapshot_history(session)
+    statements = []
+
+    def capture_query(_connection, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(session.get_bind(), "before_cursor_execute", capture_query)
+    issues = validate_tournament_submission(
+        session,
+        submission=TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),
+        source_batch_id=3,
+        tournament_date=date(2026, 1, 1),
+    )
+
+    assert not issues
+    assert all("match_games" not in statement for statement in statements)
+
+
+@pytest.mark.parametrize(
+    ("cumulative", "has_recent_match", "expected_affinity"),
+    [
+        (0, False, "-10"),
+        (10, False, "8"),
+        (10, True, "13"),
+        (25, False, "12"),
+        (25, True, "17"),
+    ],
+)
+def test_recent_partnership_bonus_is_independent_of_cumulative_experience(
+    session, cumulative, has_recent_match, expected_affinity
+):
+    _seed_valid_team(
+        session, team_id=10, player_ids=(101, 102), ratings=(Decimal("1600"), Decimal("1700")),
+        seed_clubs=False,
+    )
+    session.add(_batch(3, run_id=1, month=date(2025, 12, 1), sequence=3))
+    for match_id in range(1, cumulative + 1):
+        match_date = date(2025, 12, 2 if has_recent_match and match_id == 1 else 1)
+        _add_snapshot_match(session, match_id, match_date, 3, 1)
+    session.flush()
+    result = load_validated_tournament_input(
+        session,
+        submissions=(TeamSubmission(1, PortfolioSlot("US", "mens_doubles"), 10),),
+        source_batch_id=3,
+        tournament_date=date(2026, 1, 1),
+        recent_pair_window_days=30,
+    )
+
+    assert result.is_valid
+    entry, = result.divisions[0].entries
+    assert entry.team_total_prior_matches == cumulative
+    assert entry.recent_pair_counts == {(101, 102): int(has_recent_match)}
+    baseline = replace(entry, recent_pair_counts={(101, 102): cumulative})
+    config = MatchGenerationConfig.from_payload(None).hidden_performance_bias
+    affinity = compute_partnership_affinity_adjustment(entry, {}, config.partnership_affinity)
+    assert affinity == Decimal(expected_affinity)
+    baseline_affinity = compute_partnership_affinity_adjustment(baseline, {}, config.partnership_affinity)
+    assert baseline_affinity - affinity == (5 if cumulative and not has_recent_match else 0)
+    assert compute_experience_adjustment(entry, entry, {}, config.experience) == (
+        compute_experience_adjustment(baseline, entry, {}, config.experience)
+    )
+
+
+def _seed_snapshot_history(session):
+    session.add(_generation_run(2))
+    session.add_all([
+        _batch(3, run_id=1, month=date(2025, 12, 1), sequence=3),
+        _batch(4, run_id=1, month=date(2026, 1, 1), sequence=4),
+        _batch(5, run_id=2, month=date(2025, 12, 1), sequence=3),
+    ])
+    # The later-batch and other-run records have eligible dates but ineligible lineage.
+    rows = (
+        (date(2025, 11, 30), 2, "1600", 1),
+        (date(2025, 12, 15), 3, "1790", 1),
+        (date(2025, 12, 31), 3, "1820", 2),
+        (date(2026, 1, 1), 3, "1900", 1),
+        (date(2026, 1, 2), 3, "1910", 1),
+        (date(2025, 12, 31), 4, "1920", 1),
+        (date(2025, 12, 31), 5, "1930", 1),
+    )
+    for row_id, (record_date, batch_id, rating, game_count) in enumerate(rows, start=1):
+        session.add(PlayerRatingHistory(
+            id=row_id, player_id=101, rating_date=record_date, rating_type="doubles",
+            rating_value=Decimal(rating), batch_id=batch_id,
+        ))
+        _add_snapshot_match(session, row_id, record_date, batch_id, game_count)
+    session.commit()
+
+
+def _add_snapshot_match(
+    session, match_id, match_date, batch_id, game_count, *,
+    player_ids=(101, 102), source_team_id=10, match_type="league",
+):
+    session.add(Match(id=match_id, match_date=match_date, batch_id=batch_id, match_type=match_type))
+    session.add(MatchTeam(
+        id=match_id, match_id=match_id, team_number=1, team_score=11, source_team_id=source_team_id,
+    ))
+    for position, player_id in enumerate(player_ids, start=1):
+        session.add(MatchTeamPlayer(
+            id=match_id * 10 + position, match_team_id=match_id, player_id=player_id,
+            player_position=position,
+        ))
+    for number in range(1, game_count + 1):
+        session.add(MatchGame(
+            id=match_id * 100 + number, match_id=match_id, game_number=number,
+            team_one_score=11, team_two_score=5, winning_team_number=1, target_score=11, win_by=2,
+        ))
+
+
 def test_lifecycle_events_prefer_reactivation_over_legacy_status(session):
     _seed_valid_team(
         session,
@@ -262,6 +680,7 @@ def _seed_valid_team(
     team_type: str = "mens_doubles",
     team_status: str = "active",
     lifecycle_event: bool = True,
+    seed_clubs: bool = True,
 ) -> None:
     if session.get(GenerationRun, 1) is None:
         session.add(_generation_run(1))
@@ -323,17 +742,18 @@ def _seed_valid_team(
                 joined_date=date(2025, 1, 1),
             )
         )
-        session.add(
-            ClubMembership(
-                id=team_id * 10 + index,
-                player_id=player_id,
-                club_id=1,
-                membership_type="member",
-                start_date=date(2025, 1, 1),
-                is_primary=True,
-                generation_run_id=1,
+        if seed_clubs:
+            session.add(
+                ClubMembership(
+                    id=team_id * 10 + index,
+                    player_id=player_id,
+                    club_id=1,
+                    membership_type="member",
+                    start_date=date(2025, 1, 1),
+                    is_primary=True,
+                    generation_run_id=1,
+                )
             )
-        )
         rating = ratings[index - 1]
         if rating is not None:
             session.add(
