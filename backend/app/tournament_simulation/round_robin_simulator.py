@@ -32,7 +32,6 @@ def simulate_division_round_robin(
         standings=summarize_standings(
             entries=division.entries,
             matches=matches,
-            seed=config.seed,
         ),
         matches=matches,
     )

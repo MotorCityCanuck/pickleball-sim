@@ -97,7 +97,7 @@ def replace_official_results(
     _delete_official_results(session, simulation_run_id=simulation_run.id)
     match_number = 1
     for division_result in division_results:
-        champion = division_result.standings[0] if division_result.standings else None
+        champions = [standing.team_id for standing in division_result.standings if standing.rank == 1]
         session.add(
             TournamentDivisionResult(
                 simulation_run_id=simulation_run.id,
@@ -106,7 +106,7 @@ def replace_official_results(
                 iteration_count=1,
                 unique_team_count=len(division_result.standings),
                 match_count=len(division_result.matches),
-                champion_team_id=None if champion is None else champion.team_id,
+                champion_team_id=champions[0] if len(champions) == 1 else None,
                 summary_payload={
                     "standings": [
                         {

@@ -1,4 +1,5 @@
 """Tests for tournament service persistence workflows."""
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 import json
@@ -30,6 +31,7 @@ from app.models import (  # noqa: E402
     TournamentSubmission,
     TournamentTeamResult,
 )
+from app.generators.games import SimulatedMatchGames, score_share  # noqa: E402
 from app.tournament_simulation import (  # noqa: E402
     PortfolioSlot,
     StudentGroup,
@@ -521,6 +523,120 @@ def test_results_render_all_twelve_teams_six_groups_and_match_blocks(session):
             ]
     assert official.count('<tbody class="result-match-gap"') == 65
     assert re.findall(r"<details[^>]*>", official) == ["<details>"] * 7
+
+
+def _shared_division_results_fixture(session, monkeypatch):
+    service = TournamentService()
+    team_slots = {}
+    for division, team_ids in (
+        ("mens_doubles", range(10, 14)),
+        ("womens_doubles", range(20, 24)),
+    ):
+        for team_id in team_ids:
+            country = "US" if team_id % 2 == 0 else "CA"
+            _seed_valid_team(
+                session, team_id=team_id, player_ids=(team_id * 10, team_id * 10 + 1),
+                ratings=(Decimal("1500"), Decimal("1500")), country_code=country,
+                team_type=division,
+            )
+            team_slots[team_id] = PortfolioSlot(country, division)
+
+    creation = service.create_event(
+        event_name="Shared sporting ranks", source_batch_id=2, tournament_date=date(2025, 3, 15),
+        student_groups=tuple(StudentGroup(i, f"Consulting Group {i}") for i in (1, 2, 3)),
+        submissions=tuple(
+            TeamSubmission(group_id, team_slots[team_id], team_id)
+            for group_id, selections in (
+                (1, (10, 11, 20, 21)), (2, (12, 13, 22, 23)), (3, (10, 13, 20, 23)),
+            )
+            for team_id in selections
+        ),
+        session=session,
+    )
+    simulate_match = round_robin_simulator.simulate_tournament_match
+
+    def circular_results(rng, *, team_one, team_two, config):
+        original = simulate_match(rng, team_one=team_one, team_two=team_two, config=config)
+        # Two three-team cycles, one for first place and one for second place.
+        one_wins = (team_one.id, team_two.id) not in {(10, 12), (21, 23)}
+        scores = ((11, 8), (8, 11), (11, 8)) if one_wins else ((8, 11), (11, 8), (8, 11))
+        games = tuple(
+            replace(
+                game, team_one_score=one, team_two_score=two,
+                winning_team_number=1 if one > two else 2,
+                actual_team_one_score_share=score_share(one, two),
+            )
+            for game, (one, two) in zip(original.games.games, scores, strict=True)
+        )
+        one_games, two_games = (2, 1) if one_wins else (1, 2)
+        return replace(
+            original, winning_team_id=team_one.id if one_wins else team_two.id,
+            losing_team_id=team_two.id if one_wins else team_one.id,
+            team_one_games_won=one_games, team_two_games_won=two_games,
+            team_one_points=sum(one for one, _ in scores), team_two_points=sum(two for _, two in scores),
+            games=SimulatedMatchGames(one_games, two_games, games),
+        )
+
+    monkeypatch.setattr(round_robin_simulator, "simulate_tournament_match", circular_results)
+    event_id = creation.event.id
+    monte = service.run_monte_carlo(event_id=event_id, iterations=1, seed=22, session=session)
+    official = service.run_official(event_id=event_id, seed=22, session=session)
+    snapshot = SimpleNamespace(
+        generation_run_summary=SimpleNamespace(generation_run_id=1, generation_name="Synthetic fixture"),
+    )
+    context = tournament_routes._build_tournament_template_context(session, snapshot=snapshot)
+    return official.simulation_run.id, monte.simulation_run.id, context
+
+
+def test_shared_division_results_persist_and_render_in_both_modes(session, monkeypatch):
+    official_id, monte_id, context = _shared_division_results_fixture(session, monkeypatch)
+    official = context["tournament_official_results"]
+    men, women = official["division_results"]
+    assert [[(team["team_id"], team["final_rank"]) for team in row["standings"]] for row in (men, women)] == [
+        [(10, 1), (11, 1), (12, 1), (13, 4)],
+        [(20, 1), (21, 2), (22, 2), (23, 2)],
+    ]
+    assert men["champion_team_id"] is None
+    assert women["champion_team_id"] == 20
+    assert not men["runners_up"]
+    assert [team["team_id"] for team in men["champions"]] == [10, 11, 12]
+    assert [team["team_id"] for team in women["runners_up"]] == [21, 22, 23]
+    official_divisions = session.scalars(
+        select(TournamentDivisionResult).where(TournamentDivisionResult.simulation_run_id == official_id)
+    ).all()
+    assert {row.slot_division: [team["rank"] for team in row.summary_payload["standings"]]
+            for row in official_divisions} == {"mens_doubles": [1, 1, 1, 4], "womens_doubles": [1, 2, 2, 2]}
+
+    monte_rows = session.scalars(
+        select(TournamentTeamResult).where(TournamentTeamResult.simulation_run_id == monte_id)
+    ).all()
+    assert {team.team_id: team.average_finish for team in monte_rows} == {
+        team["team_id"]: team["final_rank"] for team in official["team_results"]
+    }
+    assert sum(team.championship_probability for team in monte_rows if team.slot_division == "mens_doubles") == 3
+    assert {team.team_id: team.top_three_probability for team in monte_rows} == {
+        team["team_id"]: int(team["final_rank"] <= 3) for team in official["team_results"]
+    }
+    assert [(row["group_name"], row["final_rank"], Decimal(row["official_score"]), row["champion_count"],
+             row["runner_up_count"]) for row in official["group_results"]] == [
+        ("Consulting Group 1", 1, 44, 3, 1),
+        ("Consulting Group 3", 2, 32, 2, 1),
+        ("Consulting Group 2", 3, 26, 1, 2),
+    ]
+    monte_groups = {row["student_group_id"]: row for row in context["tournament_results_summary"]["group_results"]}
+    for group in official["group_results"]:
+        assert Decimal(monte_groups[group["student_group_id"]]["average_rank"]) == group["final_rank"]
+        assert Decimal(monte_groups[group["student_group_id"]]["expected_score"]) == Decimal(group["official_score"])
+        for credit in group["contributions"]:
+            assert credit["champion_points"] == (10 if credit["team"]["final_rank"] == 1 else 0)
+            assert credit["runner_up_points"] == (6 if credit["team"]["final_rank"] == 2 else 0)
+
+    panels = tournament_routes.get_templates().get_template("partials/tournament_simulation_panels.html")
+    html = panels.render(context)
+    assert html.count("<strong>Joint champion</strong>") == 3
+    assert html.count("<strong>Joint runner-up</strong>") == 3
+    assert html.count("No runner-up · second place skipped") == 1
+    assert html.count('data-game-number="3"') == 24
 
 
 @pytest.mark.parametrize("status", ("pending", "running"))

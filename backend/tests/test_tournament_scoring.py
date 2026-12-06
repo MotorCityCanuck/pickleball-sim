@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+from itertools import combinations
 from pathlib import Path
 import sys
 
@@ -28,7 +29,7 @@ from app.tournament_simulation.results_summary import summarize_standings  # noq
 from app.tournament_simulation.student_scoring import rank_student_groups  # noqa: E402
 
 
-def test_head_to_head_breaks_two_team_match_win_tie():
+def test_ordinary_standings_follow_unequal_match_wins():
     teams = tuple(_team(team_id) for team_id in [1, 2, 3, 4])
     matches = (
         _match(1, 2, winner=1),
@@ -39,9 +40,29 @@ def test_head_to_head_breaks_two_team_match_win_tie():
         _match(3, 4, winner=4),
     )
 
-    standings = summarize_standings(entries=teams, matches=matches, seed=7)
+    standings = summarize_standings(entries=teams, matches=matches)
 
     assert [standing.team_id for standing in standings] == [4, 1, 2, 3]
+    assert [standing.rank for standing in standings] == [1, 2, 3, 4]
+
+
+def test_head_to_head_breaks_two_team_match_win_tie():
+    teams = tuple(_team(team_id) for team_id in range(1, 6))
+    matches = (
+        _match(1, 2, winner=1, two_points=32),
+        _match(1, 3, winner=1),
+        _match(4, 1, winner=4),
+        _match(2, 3, winner=2, two_points=20),
+        _match(2, 4, winner=2, two_points=20),
+        _match(3, 4, winner=3),
+        *(_match(5, team_id, winner=5) for team_id in range(1, 5)),
+    )
+
+    standings = summarize_standings(entries=teams, matches=matches)
+
+    assert [row.team_id for row in standings] == [5, 1, 2, 3, 4]
+    assert standings[1].match_wins == standings[2].match_wins == 2
+    assert standings[1].point_differential < standings[2].point_differential
 
 
 def test_game_differential_breaks_three_team_circular_tie():
@@ -52,7 +73,7 @@ def test_game_differential_breaks_three_team_circular_tie():
         _match(1, 3, winner=3, one_games=1, two_games=2),
     )
 
-    standings = summarize_standings(entries=teams, matches=matches, seed=7)
+    standings = summarize_standings(entries=teams, matches=matches)
 
     assert [standing.team_id for standing in standings] == [1, 3, 2]
     assert [standing.game_differential for standing in standings] == [1, 0, -1]
@@ -66,13 +87,13 @@ def test_point_differential_breaks_remaining_tie():
         _match(1, 3, winner=3, one_games=1, two_games=2, one_points=20, two_points=33),
     )
 
-    standings = summarize_standings(entries=teams, matches=matches, seed=7)
+    standings = summarize_standings(entries=teams, matches=matches)
 
     assert [standing.team_id for standing in standings] == [2, 3, 1]
     assert [standing.point_differential for standing in standings] == [5, 0, -5]
 
 
-def test_seeded_tiebreak_is_reproducible():
+def test_unresolved_circular_tie_gives_all_three_teams_first_place():
     teams = tuple(_team(team_id) for team_id in [1, 2, 3])
     matches = (
         _match(1, 2, winner=1, one_games=2, two_games=1, one_points=30, two_points=30),
@@ -80,10 +101,116 @@ def test_seeded_tiebreak_is_reproducible():
         _match(1, 3, winner=3, one_games=1, two_games=2, one_points=30, two_points=30),
     )
 
-    first = summarize_standings(entries=teams, matches=matches, seed=42)
-    second = summarize_standings(entries=teams, matches=matches, seed=42)
+    standings = summarize_standings(entries=teams, matches=matches)
+    reverse_order = summarize_standings(entries=teams[::-1], matches=matches[::-1])
 
-    assert first == second
+    assert [(standing.team_id, standing.rank) for standing in standings] == [(1, 1), (2, 1), (3, 1)]
+    assert reverse_order == standings
+
+
+@pytest.mark.parametrize("split_by", ["games", "points"])
+def test_reapplies_head_to_head_after_a_differential_splits_a_tie(split_by):
+    teams = tuple(_team(team_id) for team_id in (1, 2, 3, 4))
+    if split_by == "games":
+        # Point differential would favor team 2, but team 1 won their direct match.
+        matches_against_fourth = (
+            _match(1, 4, winner=1, two_games=0),
+            _match(2, 4, winner=2, two_games=0, two_points=21),
+            _match(3, 4, winner=3),
+        )
+    else:
+        matches_against_fourth = (
+            _match(1, 4, winner=1, two_points=23),
+            _match(2, 4, winner=2, two_points=23),
+            _match(3, 4, winner=3, two_points=28),
+        )
+    matches = (
+        _match(1, 2, winner=1),
+        _match(2, 3, winner=2),
+        _match(3, 1, winner=3),
+        *matches_against_fourth,
+    )
+
+    standings = summarize_standings(entries=teams, matches=matches)
+
+    assert [(row.team_id, row.rank) for row in standings] == [(1, 1), (2, 2), (3, 3), (4, 4)]
+
+
+def test_nested_subgroup_splits_keep_the_order_of_separated_teams():
+    teams = tuple(_team(team_id) for team_id in range(1, 8))
+    matches = (
+        *(_match(1, team_id, winner=1) for team_id in (2, 3, 4)),
+        _match(2, 3, winner=2),
+        _match(3, 4, winner=3),
+        _match(4, 2, winner=4),
+        *(_match(team_id, 1, winner=team_id, two_games=0) for team_id in (5, 6, 7)),
+        *(_match(5, team_id, winner=5) for team_id in (2, 3, 4, 6, 7)),
+        _match(2, 6, winner=2, two_games=0),
+        _match(3, 6, winner=3, two_games=0, two_points=20),
+        _match(4, 6, winner=4),
+        *(_match(team_id, 7, winner=team_id) for team_id in (2, 3, 4, 6)),
+    )
+
+    standings = summarize_standings(entries=teams, matches=matches)
+
+    assert [row.team_id for row in standings] == [5, 1, 2, 3, 4, 6, 7]
+    assert [row.match_wins for row in standings] == [6, 3, 3, 3, 3, 2, 1]
+
+
+@pytest.mark.parametrize(
+    ("missing_match", "upset", "expected_ranks"),
+    [
+        ((1, 2), None, [1, 1, 3, 4, 5]),
+        ((2, 3), None, [1, 2, 2, 4, 5]),
+        (None, (2, 4), [1, 2, 2, 2, 5]),
+    ],
+    ids=["joint-two-team-champions", "joint-two-team-runners-up", "joint-three-team-runners-up"],
+)
+def test_shared_standings_use_competition_rank_numbering(missing_match, upset, expected_ranks):
+    teams = tuple(_team(team_id) for team_id in range(1, 6))
+    matches = []
+    for team_one, team_two in combinations(range(1, 6), 2):
+        if (team_one, team_two) == missing_match:
+            continue
+        if (team_one, team_two) == upset:
+            team_one, team_two = team_two, team_one
+        matches.append(_match(team_one, team_two, winner=team_one))
+
+    standings = summarize_standings(entries=teams, matches=tuple(matches))
+
+    assert [standing.rank for standing in standings] == expected_ranks
+
+
+def test_shared_sporting_ranks_get_full_group_credit():
+    joint_champions = DivisionResult(
+        slot=PortfolioSlot("ALL", "mens"),
+        standings=(
+            _standing(team_id=1, rank=1, wins=2, group_ids=(1, 2)),
+            _standing(team_id=2, rank=1, wins=2, group_ids=(1,)),
+            _standing(team_id=3, rank=3, wins=0, group_ids=(2,)),
+        ),
+        matches=(),
+    )
+    joint_runners_up = DivisionResult(
+        slot=PortfolioSlot("ALL", "womens"),
+        standings=(
+            _standing(team_id=4, rank=1, wins=3, group_ids=(3,)),
+            _standing(team_id=5, rank=2, wins=1, group_ids=(1, 2)),
+            _standing(team_id=6, rank=2, wins=1, group_ids=(2,)),
+            _standing(team_id=7, rank=5, wins=0, group_ids=(1,)),
+        ),
+        matches=(),
+    )
+    config = TournamentScoringConfig(top_four_points_enabled=True)
+
+    scores = score_student_groups((joint_champions, joint_runners_up), config=config)
+
+    assert [(score.score, score.champion_count, score.runner_up_count, score.top_four_count,
+             score.match_wins) for score in scores] == [
+        (Decimal("40"), 2, 1, 3, 5),
+        (Decimal("38"), 1, 2, 4, 4),
+        (Decimal("16"), 1, 0, 1, 3),
+    ]
 
 
 def test_score_student_groups_credits_duplicate_selected_teams():

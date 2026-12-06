@@ -80,8 +80,10 @@ def official_results(session: Session, *, event_id: int) -> dict[str, Any] | Non
         name = division["slot_division"]
         division["standings"] = sorted(
             (team for team in teams.values() if team["slot_division"] == name),
-            key=lambda team: team["final_rank"],
+            key=lambda team: (team["final_rank"], team["team_id"]),
         )
+        division["champions"] = [team for team in division["standings"] if team["final_rank"] == 1]
+        division["runners_up"] = [team for team in division["standings"] if team["final_rank"] == 2]
         division["matches"] = list(matches_by_division[name].values())
         division["game_numbers"] = sorted({
             number for row in division["matches"] for number in row["games"]

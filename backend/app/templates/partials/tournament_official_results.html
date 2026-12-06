@@ -60,10 +60,15 @@
     <section class="result-card">
         <h5>{{ division_label }} · Combined Canada–USA</h5>
         <div class="result-places">
-            {% for team in division.standings[:2] %}
-                <p{% if team.final_rank == 1 %} class="result-champion"{% endif %}>
-                    <strong>{{ 'Champion' if team.final_rank == 1 else 'Runner-up' }}</strong> · Team {{ team.team_id }} ({{ team.slot_country_code }})
+            {% for team in division.champions %}
+                <p class="result-champion">
+                    <strong>{{ 'Joint champion' if division.champions | length > 1 else 'Champion' }}</strong> · Team {{ team.team_id }} ({{ team.slot_country_code }})
                 </p>
+            {% endfor %}
+            {% for team in division.runners_up %}
+                <p><strong>{{ 'Joint runner-up' if division.runners_up | length > 1 else 'Runner-up' }}</strong> · Team {{ team.team_id }} ({{ team.slot_country_code }})</p>
+            {% else %}
+                {% if division.champions | length > 1 %}<p>No runner-up · second place skipped</p>{% endif %}
             {% endfor %}
         </div>
         <div class="result-scroll" tabindex="0" role="region" aria-label="{{ division_label }} standings">
