@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import random
 from typing import Callable
 
 from .config import TournamentScoringConfig, TournamentSimulationConfig
-from .dtos import DivisionResult, StudentGroupScore, TournamentDivision
+from .dtos import DivisionResult, TournamentDivision
 from .round_robin_simulator import simulate_division_round_robin
-from .student_scoring import score_student_groups
+from .student_scoring import rank_student_groups, score_student_groups
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ def run_monte_carlo(
     scoring_config: TournamentScoringConfig,
     iterations: int,
     progress_callback: Callable[[int, int], None] | None = None,
+    stable_group_ids: Mapping[int, int] | None = None,
 ) -> MonteCarloResult:
     """Run repeated in-memory tournament simulations and aggregate results."""
     if iterations < 1:
@@ -64,7 +66,8 @@ def run_monte_carlo(
     progress_step = max(1, (iterations + 9) // 10)
 
     for iteration in range(iterations):
-        rng = random.Random(simulation_config.seed + iteration)
+        iteration_seed = simulation_config.seed + iteration
+        rng = random.Random(iteration_seed)
         division_results = tuple(
             simulate_division_round_robin(
                 division,
@@ -79,7 +82,9 @@ def run_monte_carlo(
             division_results,
             config=scoring_config,
         )
-        ranked_scores = _rank_group_scores(group_scores)
+        ranked_scores = rank_student_groups(
+            group_scores, seed=iteration_seed, stable_group_ids=stable_group_ids
+        )
         for rank, score in ranked_scores:
             group_score_sum[score.group_id] += score.score
             group_rank_sum[score.group_id] += rank
@@ -133,13 +138,6 @@ def _accumulate_team_results(
             )
             if team_one_upset or team_two_upset:
                 team_counts[match.winning_team_id]["upsets"] += 1
-
-
-def _rank_group_scores(
-    group_scores: tuple[StudentGroupScore, ...],
-) -> tuple[tuple[int, StudentGroupScore], ...]:
-    ordered = sorted(group_scores, key=lambda score: (-score.score, score.group_id))
-    return tuple((index + 1, score) for index, score in enumerate(ordered))
 
 
 def _team_aggregates(

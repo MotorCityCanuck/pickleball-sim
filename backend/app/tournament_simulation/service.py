@@ -34,7 +34,7 @@ from .persistence import (
 )
 from .monte_carlo import run_monte_carlo
 from .round_robin_simulator import simulate_division_round_robin
-from .student_scoring import score_student_groups
+from .student_scoring import rank_student_groups, score_student_groups
 from .team_loader import (
     SubmissionValidationIssue,
     TeamSubmission,
@@ -463,16 +463,17 @@ class TournamentService:
                 raise ValueError("Tournament event has invalid submissions")
 
             scoring_config = _scoring_config(event.config_snapshot)
+            group_db_id_by_input_id = _group_db_id_by_input_id(
+                session,
+                event_id=event.id,
+            )
             if simulation_run.run_type == "monte_carlo":
-                group_db_id_by_input_id = _group_db_id_by_input_id(
-                    session,
-                    event_id=event.id,
-                )
                 result = run_monte_carlo(
                     validation.divisions,
                     simulation_config=simulation_config,
                     scoring_config=scoring_config,
                     iterations=int(simulation_run.iteration_count or 1),
+                    stable_group_ids=group_db_id_by_input_id,
                     progress_callback=lambda completed, total: _update_monte_carlo_progress(
                         session,
                         simulation_run=simulation_run,
@@ -492,11 +493,7 @@ class TournamentService:
                     group_db_id_by_input_id=group_db_id_by_input_id,
                 )
             elif simulation_run.run_type == "official":
-                group_db_id_by_input_id = _group_db_id_by_input_id(
-                    session,
-                    event_id=event.id,
-                )
-                rng = random.Random(int(simulation_run.seed or 1))
+                rng = random.Random(simulation_config.seed)
                 division_results = tuple(
                     simulate_division_round_robin(
                         division,
@@ -509,12 +506,17 @@ class TournamentService:
                     division_results,
                     config=scoring_config,
                 )
+                ranked_group_scores = rank_student_groups(
+                    group_scores,
+                    seed=simulation_config.seed,
+                    stable_group_ids=group_db_id_by_input_id,
+                )
                 replace_official_results(
                     session,
                     simulation_run=simulation_run,
                     division_results=division_results,
                     team_slots=_team_slots(validation),
-                    group_scores=group_scores,
+                    ranked_group_scores=ranked_group_scores,
                     group_db_id_by_input_id=group_db_id_by_input_id,
                 )
             else:

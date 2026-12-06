@@ -79,7 +79,7 @@ def replace_official_results(
     simulation_run: TournamentSimulationRun,
     division_results: tuple[DivisionResult, ...],
     team_slots: dict[int, tuple[str, str]],
-    group_scores: tuple[StudentGroupScore, ...],
+    ranked_group_scores: tuple[tuple[int, StudentGroupScore], ...],
     group_db_id_by_input_id: dict[int, int],
 ) -> None:
     """Persist official division, team, group, match, and game outputs."""
@@ -171,10 +171,7 @@ def replace_official_results(
                 )
             match_number += 1
 
-    for rank, group_score in enumerate(
-        sorted(group_scores, key=lambda score: (-score.score, score.group_id)),
-        start=1,
-    ):
+    for rank, group_score in ranked_group_scores:
         session.add(
             TournamentGroupResult(
                 simulation_run_id=simulation_run.id,

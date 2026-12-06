@@ -353,6 +353,44 @@ def test_official_run_persists_match_and_game_results(session):
     assert len(detail["games"]) == 3
 
 
+def test_official_and_one_iteration_monte_carlo_agree_on_exact_group_ties(session):
+    _seed_two_valid_teams(session)
+    service = TournamentService()
+    creation = service.create_event(
+        event_name="Group tie fixture",
+        source_batch_id=2,
+        tournament_date=date(2025, 3, 15),
+        student_groups=(StudentGroup(1, "First form group"), StudentGroup(9, "Later form group")),
+        submissions=tuple(
+            TeamSubmission(group_id, PortfolioSlot(country, "mens_doubles"), team_id)
+            for group_id in (1, 9)
+            for country, team_id in (("US", 10), ("CA", 20))
+        ),
+        session=session,
+    )
+
+    official = service.run_official(event_id=creation.event.id, seed=3, session=session)
+    monte = service.run_monte_carlo(
+        event_id=creation.event.id, iterations=1, seed=3, session=session
+    )
+    groups = sorted(creation.student_groups, key=lambda group: group.id)
+    assert [(group.id, group.external_group_key) for group in groups] == [(1, "1"), (2, "9")]
+    rows = session.scalars(select(TournamentGroupResult)).all()
+    official_rows = {
+        row.student_group_id: row for row in rows if row.simulation_run_id == official.simulation_run.id
+    }
+    monte_rows = {
+        row.student_group_id: row for row in rows if row.simulation_run_id == monte.simulation_run.id
+    }
+    assert {group_id: row.final_rank for group_id, row in official_rows.items()} == {1: 2, 2: 1}
+    assert official_rows[1].official_score == official_rows[2].official_score
+    for group_id, row in official_rows.items():
+        aggregate = monte_rows[group_id]
+        assert aggregate.expected_score == row.official_score
+        assert aggregate.average_rank == row.final_rank
+        assert aggregate.rank_distribution == {str(row.final_rank): 1}
+
+
 def test_official_launch_form_shows_status_and_independent_results(session):
     _seed_two_valid_teams(session)
     service = TournamentService()
@@ -561,9 +599,11 @@ def test_execute_run_commits_intermediate_monte_carlo_progress(session, session_
         scoring_config,
         iterations,
         progress_callback=None,
+        stable_group_ids=None,
     ):
         assert iterations == 10
         assert progress_callback is not None
+        assert stable_group_ids == {1: 1, 2: 2}
         progress_callback(5, 10)
         probe_session = session_factory()
         try:

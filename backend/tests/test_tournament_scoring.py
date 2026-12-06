@@ -1,8 +1,11 @@
 """Tests for tournament standings tie-breaks and student scoring."""
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 import sys
+
+import pytest
 
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -20,8 +23,9 @@ from app.tournament_simulation import (  # noqa: E402
     TournamentTeamEntry,
     score_student_groups,
 )
-from app.tournament_simulation.dtos import TournamentMatchResult  # noqa: E402
+from app.tournament_simulation.dtos import StudentGroupScore, TournamentMatchResult  # noqa: E402
 from app.tournament_simulation.results_summary import summarize_standings  # noqa: E402
+from app.tournament_simulation.student_scoring import rank_student_groups  # noqa: E402
 
 
 def test_head_to_head_breaks_two_team_match_win_tie():
@@ -106,6 +110,50 @@ def test_score_student_groups_credits_duplicate_selected_teams():
         (2, Decimal("14")),
         (3, Decimal("7")),
     ]
+    assert [(score.champion_count, score.runner_up_count, score.match_wins) for score in scores] == [
+        (1, 0, 2),
+        (1, 0, 2),
+        (0, 1, 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("higher_metrics", "lower_metrics"),
+    [
+        ((18, 0, 0, 0), (17, 1, 1, 10)),
+        ((17, 1, 0, 0), (17, 0, 1, 10)),
+        ((17, 1, 2, 0), (17, 1, 1, 10)),
+        ((17, 1, 2, 3), (17, 1, 2, 2)),
+    ],
+    ids=["points", "champions", "runners-up", "match-wins"],
+)
+def test_consulting_group_rank_respects_sporting_precedence(higher_metrics, lower_metrics):
+    points, champions, runners_up, wins = higher_metrics
+    higher = StudentGroupScore(2, Decimal(points), champions, runners_up, 0, wins)
+    points, champions, runners_up, wins = lower_metrics
+    lower = StudentGroupScore(1, Decimal(points), champions, runners_up, 3, wins)
+
+    assert rank_student_groups((lower, higher), seed=4) == ((1, higher), (2, lower))
+
+
+def test_exact_group_ties_depend_on_seed_and_stable_identity():
+    first = StudentGroupScore(1, Decimal("17"), 1, 0, 7, 7)
+    second = replace(first, group_id=9, top_four_count=1)
+    stable_ids = {1: 249, 9: 333}
+
+    ranked = rank_student_groups((first, second), seed=2, stable_group_ids=stable_ids)
+    assert ranked == ((1, second), (2, first))
+    assert rank_student_groups((first, second), seed=2, stable_group_ids=stable_ids) == ranked
+    assert rank_student_groups((second, first), seed=2, stable_group_ids=stable_ids) == ranked
+    assert rank_student_groups((first, second), seed=1, stable_group_ids=stable_ids) == (
+        (1, first), (2, second)
+    )
+
+    moved_first = replace(first, group_id=9)
+    moved_second = replace(second, group_id=1)
+    assert rank_student_groups(
+        (moved_first, moved_second), seed=2, stable_group_ids={9: 249, 1: 333}
+    ) == ((1, moved_second), (2, moved_first))
 
 
 def _standing(*, team_id: int, rank: int, wins: int, group_ids: tuple[int, ...]):

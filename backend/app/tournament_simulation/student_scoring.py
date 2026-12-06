@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from decimal import Decimal
+from hashlib import sha256
 
 from .config import TournamentScoringConfig
 from .dtos import DivisionResult, StudentGroupScore
@@ -49,3 +51,25 @@ def score_student_groups(
         )
         for group_id, score in sorted(scores.items())
     )
+
+
+def rank_student_groups(
+    group_scores: tuple[StudentGroupScore, ...],
+    *,
+    seed: int,
+    stable_group_ids: Mapping[int, int] | None = None,
+) -> tuple[tuple[int, StudentGroupScore], ...]:
+    """Rank scores using persisted group identities when the scores use form IDs."""
+    def ranking_key(score: StudentGroupScore) -> tuple[Decimal, int, int, int, bytes, int]:
+        stable_id = score.group_id if stable_group_ids is None else stable_group_ids[score.group_id]
+        tie_token = sha256(f"consulting-group:{seed}:{stable_id}".encode("ascii")).digest()
+        return (
+            -score.score,
+            -score.champion_count,
+            -score.runner_up_count,
+            -score.match_wins,
+            tie_token,
+            stable_id,
+        )
+
+    return tuple(enumerate(sorted(group_scores, key=ranking_key), start=1))
