@@ -524,6 +524,38 @@ def build_control_panel_router() -> APIRouter:
             ),
         )
 
+    @router.get("/control/partials/tournament/comparison", response_class=HTMLResponse)
+    def control_panel_tournament_comparison(
+        request: Request,
+        event_id: int,
+        run_id: list[int] = Query(default=[]),
+        session: Session = Depends(get_session),
+        queries: ControlPanelQueries = Depends(get_control_panel_queries),
+        tournament_service: TournamentService = Depends(get_tournament_service),
+    ) -> HTMLResponse:
+        snapshot = queries.get_control_panel_snapshot(session)
+        generation = snapshot.generation_run_summary
+        batch = latest_completed_source_batch(session, generation_run_id=generation.generation_run_id) if generation else None
+        event = session.scalar(
+            select(TournamentEvent)
+            .where(TournamentEvent.generation_run_id == batch.generation_run_id,
+                   TournamentEvent.source_batch_id == batch.id)
+            .order_by(TournamentEvent.id.desc())
+            .limit(1)
+        ) if batch else None
+        if event is None or event.id != event_id or not _saved_tournament_ready(session, event):
+            return HTMLResponse("Save and validate the current tournament submissions before comparing runs.", status_code=400)
+        try:
+            options, summaries = tournament_service.monte_carlo_comparison(
+                session=session, event=event, run_ids=tuple(run_id),
+            )
+        except ValueError as exc:
+            return HTMLResponse(str(exc), status_code=400)
+        return templates.TemplateResponse(
+            request, "partials/tournament_comparison_content.html",
+            _tournament_comparison_context(session, event_id, options, summaries, run_id),
+        )
+
     @router.post(
         "/control/tournaments/submissions/validate-field",
         response_class=HTMLResponse,
@@ -3405,6 +3437,71 @@ def _official_tournament_panel_context(
     }
 
 
+def _tournament_comparison_context(session, event_id, options, summaries, run_ids):
+    context = {
+        "options": options, "runs": summaries, "selected_ids": run_ids,
+        "different_seeds": len({run["seed"] for run in summaries}) > 1,
+    }
+    if not summaries:
+        return context
+    groups = session.execute(
+        select(TournamentStudentGroup.id, TournamentStudentGroup.group_name)
+        .where(TournamentStudentGroup.event_id == event_id)
+        .order_by(TournamentStudentGroup.id)
+    ).all()
+    team_slots = session.execute(
+        select(TournamentSubmission.slot_division, TournamentSubmission.slot_country_code, TournamentSubmission.team_id)
+        .where(TournamentSubmission.event_id == event_id)
+        .distinct()
+        .order_by(TournamentSubmission.slot_division, TournamentSubmission.slot_country_code, TournamentSubmission.team_id)
+    ).all()
+    group_results = [
+        {row["student_group_id"]: row for row in run["group_results"]}
+        for run in summaries
+    ]
+    team_results = [
+        {(row["slot_division"], row["slot_country_code"], row["team_id"]): row for row in run["team_results"]}
+        for run in summaries
+    ]
+    context["groups"] = [
+        (name, [
+            (_comparison_group_probability(row, run["iteration_count"]), row.get("expected_score"))
+            for run, results in zip(summaries, group_results)
+            for row in (results.get(group_id, {}),)
+        ])
+        for group_id, name in groups
+    ]
+    context["teams"] = [
+        (division, country, team_id, [
+            (_comparison_probability(row.get("championship_probability")),
+             _comparison_probability(row.get("top_three_probability")))
+            for results in team_results
+            for row in (results.get((division, country, team_id), {}),)
+        ])
+        for division, country, team_id in team_slots
+    ]
+    return context
+
+
+def _comparison_group_probability(row, iteration_count):
+    distribution = row.get("rank_distribution")
+    if distribution is None:
+        return None
+    return _comparison_probability(Decimal(distribution.get("1", distribution.get(1, 0))) / iteration_count)
+
+
+def _comparison_probability(value):
+    if value is None:
+        return None
+    # Retain the resolution of persisted team probabilities. Group rates can
+    # be smaller still (a single first place divided by the iteration count).
+    percent = _decimal_value(value) * 100
+    if 0 < percent < Decimal("0.001"):
+        return "<0.001%"
+    formatted = _percentage_display(value, precision="0.001")[:-1].rstrip("0").rstrip(".")
+    return f"{formatted if '.' in formatted else formatted + '.0'}%"
+
+
 def _tournament_results_summary(
     session: Session,
     *,
@@ -3637,8 +3734,8 @@ def _decimal_value(value: object) -> Decimal:
         return Decimal("0")
 
 
-def _percentage_display(value: object) -> str:
-    percent = (_decimal_value(value) * Decimal("100")).quantize(Decimal("0.1"))
+def _percentage_display(value: object, *, precision: str = "0.1") -> str:
+    percent = (_decimal_value(value) * Decimal("100")).quantize(Decimal(precision))
     return f"{percent}%"
 
 

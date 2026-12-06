@@ -1707,6 +1707,113 @@ def test_tournament_results_disclosures_render_closed_on_page_and_poll(session_f
         assert before == after
 
 
+def test_tournament_comparison_only_reads_eligible_runs_and_aligns_saved_results(session_factory):
+    _seed_tournament_event_state(session_factory)
+    routes = _route_map(create_app())
+    path = "/control/partials/tournament/comparison"
+    with session_factory() as session:
+        page_path = "/control/partials/tournament"
+        page = routes[page_path](
+            request=_request(page_path), session=session, queries=ControlPanelQueries(),
+        ).body.decode()
+        assert page.index('id="tournament-results-panel"') < page.index('id="tournament-comparison"')
+        assert '<details class="result-disclosure" id="tournament-comparison-disclosure">' in page
+        assert "comparison_run" not in page.split('id="tournament-comparison-content">', 1)[0]
+
+        session.execute(text("""
+            INSERT INTO tournament_events
+                (id, event_name, generation_run_id, source_batch_id, tournament_date, config_snapshot, status)
+            VALUES (300, 'Earlier event', 2, 22, '2026-02-01', '{}', 'ready')
+        """))
+        session.execute(text("""
+            UPDATE tournament_simulation_runs
+            SET completed_at = '2026-02-01 09:03:15' WHERE id = 303
+        """))
+        session.execute(text("""
+            INSERT INTO tournament_simulation_runs
+                (id, event_id, run_type, status, seed, iteration_count, config_snapshot, completed_at)
+            VALUES
+                (304, 301, 'monte_carlo', 'succeeded', 7, 250, '{}', '2026-02-01 10:00:00'),
+                (305, 301, 'monte_carlo', 'succeeded', 8, 5000, '{}', '2026-02-01 10:01:00'),
+                (306, 300, 'monte_carlo', 'succeeded', 7, 250, '{}', '2026-02-01 10:02:00'),
+                (307, 301, 'official', 'succeeded', 7, 1, '{}', '2026-02-01 10:03:00'),
+                (308, 301, 'monte_carlo', 'failed', 7, 250, '{}', '2026-02-01 10:04:00'),
+                (309, 301, 'monte_carlo', 'running', 7, 250, '{}', NULL),
+                (310, 301, 'monte_carlo', 'succeeded', 7, 250, '{"different": true}', '2026-02-01 10:05:00'),
+                (311, 301, 'monte_carlo', 'pending', 7, 250, '{}', NULL),
+                (312, 301, 'monte_carlo', 'succeeded', 7, 1000, '{}', '2026-02-01 10:00:00')
+        """))
+        session.execute(text("""
+            INSERT INTO tournament_group_results
+                (simulation_run_id, student_group_id, expected_score, rank_distribution)
+            VALUES (305, 402, 17, '{"2": 5000}'),
+                   (305, 401, 0, '{"1": 1,"2": 4999}'),
+                   (304, 401, 11, '{"1": 250}')
+        """))
+        session.execute(text("""
+            INSERT INTO tournament_team_results
+                (simulation_run_id, slot_country_code, slot_division, team_id,
+                 championship_probability, top_three_probability)
+            VALUES (305, 'US', 'mixed_doubles', 9002, 0.4, 0.9),
+                   (305, 'CA', 'mens_doubles', 9001, 0.00020, NULL)
+        """))
+        session.commit()
+
+        def get(ids=(), event_id=301):
+            return routes[path](
+                request=_request(path), event_id=event_id, run_id=list(ids), session=session,
+                queries=ControlPanelQueries(), tournament_service=TournamentService(),
+            )
+
+        session.connection().exec_driver_sql("PRAGMA query_only = ON")
+        try:
+            empty = get().body.decode()
+            assert re.findall(r'name="comparison_run" value="(\d+)"', empty) == ["305", "312", "304", "303"]
+            assert "0 of 3 runs selected" in empty and 'data-comparison-tables' not in empty
+            assert 'data-comparison-tables' not in get([303]).body.decode()
+            pair = get([304, 303]).body.decode()
+            assert "different random seeds" not in pair
+            comparison = get([305, 304, 303]).body.decode()
+            assert "3 of 3 runs selected" in comparison and "Clear Selection" in comparison
+            assert re.search(r'name="comparison_run" value="312"\s+disabled', comparison)
+            assert "different random seeds" in comparison
+            assert "2026-02-01 10:00:00 UTC" in comparison
+            headings = comparison.split('<thead>', 1)[1].split('</thead>', 1)[0]
+            assert headings.index("Run 303") < headings.index("Run 304") < headings.index("Run 305")
+            headings = get([305, 312]).body.decode().split('<thead>', 1)[1].split('</thead>', 1)[0]
+            assert headings.index("Run 312") < headings.index("Run 305")
+            assert re.findall(r'<details[^>]+data-comparison-detail="([^"]+)"', comparison) == [
+                "championship", "points", "teams",
+            ]
+            assert "0.02%" in comparison and "0.02% / Unavailable" in comparison
+            assert re.search(r'Group 1</th>\s*<td>31\.250</td><td>11\.000</td><td>0\.000</td>', comparison)
+            assert re.search(r'Group 2</th>\s*<td>28\.500</td><td>Unavailable</td><td>17\.000</td>', comparison)
+            assert "0 of 3 runs selected" in get().body.decode()  # Clear uses the same GET with no IDs.
+            for ids in ([303, 303], [303, 304, 305, 312], [0], [999], [306], [307], [308], [309], [310], [311]):
+                rejected = get(ids)
+                assert rejected.status_code == 400
+                assert b"data-comparison-tables" not in rejected.body
+            assert get(event_id=300).status_code == 400
+        finally:
+            session.connection().exec_driver_sql("PRAGMA query_only = OFF")
+
+        session.execute(text("""
+            INSERT INTO tournament_events
+                (id, event_name, generation_run_id, source_batch_id, tournament_date, config_snapshot, status)
+            SELECT 312, 'New saved event', generation_run_id, source_batch_id, tournament_date, config_snapshot, status
+            FROM tournament_events WHERE id = 301
+        """))
+        session.execute(text("""
+            INSERT INTO tournament_submissions
+                (event_id, student_group_id, slot_country_code, slot_division, team_id, validation_status)
+            VALUES (312, 401, 'CA', 'mens_doubles', 9001, 'valid')
+        """))
+        session.commit()
+        assert get([303]).status_code == 400
+        assert get([303], event_id=312).status_code == 400
+        assert b"No eligible completed Monte Carlo runs" in get(event_id=312).body
+
+
 def test_tournament_team_field_validation_shows_error_for_invalid_team_id(session_factory):
     _seed_completed_generation_state(session_factory)
     app = create_app()

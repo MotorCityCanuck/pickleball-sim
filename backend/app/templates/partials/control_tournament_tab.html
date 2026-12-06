@@ -181,6 +181,7 @@
         </form>
 
         {% include "partials/tournament_simulation_panels.html" %}
+        {% include "partials/tournament_comparison.html" %}
 
         <script>
             window.serializeTournamentSubmissionForm = function serializeTournamentSubmissionForm(form) {
@@ -219,6 +220,7 @@
                 const startsDirty = dirtyShell?.dataset.tournamentDirty === "true";
                 const saveStatus = document.getElementById("tournament-save-status");
                 const saveButton = document.getElementById("tournament-save-button");
+                {% include "partials/tournament_comparison_script.html" %}
                 const groupCountInput = document.getElementById("tournament-group-count");
                 const defaultButtonLabel = saveButton ? saveButton.textContent : "";
                 const minGroupCount = 2;
@@ -275,6 +277,7 @@
                     }
                     const simulationPanel = document.getElementById("tournament-monte-carlo-panel");
                     const isLocked = isDirty || simulationPanel?.dataset.savedReady !== "true";
+                    setComparisonLocked(isLocked);
                     const simulationBadge = document.getElementById("tournament-monte-carlo-badge");
                     const simulationControls = document.querySelectorAll("[data-tournament-monte-carlo-control='true']");
                     const simulationMessage = document.getElementById("tournament-monte-carlo-lock-message");
@@ -399,6 +402,7 @@
                     }
                     document.querySelectorAll("#tournament-results-panel details[open]")
                         .forEach((detail) => { detail.open = false; });
+                    closeComparison();
                 });
                 document.body.addEventListener("htmx:beforeSwap", (event) => {
                     if (!form.isConnected || event.detail.target?.id !== "tournament-simulation-panels") {
@@ -462,6 +466,7 @@
                         resultsSelection = null;
                     }
                     setSimulationLockState(dirtyShell?.dataset.tournamentDirty === "true");
+                    refreshComparisonIfNeeded();
                 });
                 setSimulationLockState(dirtyShell?.dataset.tournamentDirty === "true");
             })();

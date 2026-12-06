@@ -29,8 +29,10 @@ from .config import TournamentScoringConfig, TournamentSimulationConfig
 from .dtos import StudentGroup
 from .persistence import (
     latest_run_summary,
+    monte_carlo_comparison_options,
     replace_monte_carlo_results,
     replace_official_results,
+    selected_monte_carlo_summaries,
 )
 from .monte_carlo import run_monte_carlo
 from .round_robin_simulator import simulate_division_round_robin
@@ -238,6 +240,14 @@ class TournamentService:
             return latest_run_summary(session, event_id=event_id, run_type=run_type, completed_only=completed_only)
         with session_scope() as active_session:
             return latest_run_summary(active_session, event_id=event_id, run_type=run_type, completed_only=completed_only)
+
+    def monte_carlo_comparison(
+        self, *, event: TournamentEvent, run_ids: tuple[int, ...], session: Session,
+    ):
+        # A save creates a new event. Date, historical source and submitted teams
+        # are shared by every run registered against that event.
+        summaries = selected_monte_carlo_summaries(session, event, run_ids)
+        return monte_carlo_comparison_options(session, event), summaries
 
     def official_match_detail(
         self,

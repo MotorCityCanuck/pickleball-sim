@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     TournamentDivisionResult,
+    TournamentEvent,
     TournamentGroupResult,
     TournamentOfficialGame,
     TournamentOfficialMatch,
@@ -203,7 +204,54 @@ def latest_run_summary(
     run = session.scalar(statement.order_by(TournamentSimulationRun.id.desc()).limit(1))
     if run is None:
         return None
+    return _run_summary(session, run)
 
+
+def _comparable_monte_carlo_runs(event: TournamentEvent):
+    return (
+        TournamentSimulationRun.event_id == event.id,
+        TournamentSimulationRun.run_type == "monte_carlo",
+        TournamentSimulationRun.status == "succeeded",
+        TournamentSimulationRun.completed_at.is_not(None),
+        TournamentSimulationRun.iteration_count > 0,
+        TournamentSimulationRun.config_snapshot == TournamentEvent.config_snapshot,
+    )
+
+
+def monte_carlo_comparison_options(session: Session, event: TournamentEvent):
+    run = TournamentSimulationRun
+    return session.execute(
+        select(run.id, run.iteration_count, run.seed, run.completed_at)
+        .join(TournamentEvent, TournamentEvent.id == run.event_id)
+        .where(*_comparable_monte_carlo_runs(event))
+        .order_by(run.completed_at.desc(), run.id.desc())
+    ).all()
+
+
+def selected_monte_carlo_summaries(
+    session: Session, event: TournamentEvent, run_ids: tuple[int, ...],
+) -> list[dict[str, Any]]:
+    if len(run_ids) > 3:
+        raise ValueError("Select up to three runs.")
+    if len(set(run_ids)) != len(run_ids):
+        raise ValueError("Select distinct runs.")
+    if any(not 1 <= run_id <= 2**63 - 1 for run_id in run_ids):
+        raise ValueError("Select valid run IDs.")
+    if not run_ids:
+        return []
+    run = TournamentSimulationRun
+    selected = session.scalars(
+        select(run)
+        .join(TournamentEvent, TournamentEvent.id == run.event_id)
+        .where(*_comparable_monte_carlo_runs(event), run.id.in_(run_ids))
+        .order_by(run.iteration_count, run.id)
+    ).all()
+    if len(selected) != len(run_ids):
+        raise ValueError("One or more selected runs are unavailable for this saved event.")
+    return [_run_summary(session, row) for row in selected] if len(selected) >= 2 else []
+
+
+def _run_summary(session: Session, run: TournamentSimulationRun) -> dict[str, Any]:
     team_rows = session.execute(
         select(TournamentTeamResult).where(
             TournamentTeamResult.simulation_run_id == run.id

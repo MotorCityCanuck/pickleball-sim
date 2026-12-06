@@ -4,6 +4,7 @@
 {% set monte = tournament_event_summary.latest_monte_carlo_run if tournament_event_summary else none %}
 {% set monte_active = monte and monte.status in ('pending', 'running') %}
 <div id="tournament-simulation-panels" style="display:grid; gap:16px;"
+    data-comparison-revision="{{ tournament_results_summary.simulation_run_id if tournament_results_summary else '' }}"
     {% if monte_active or (official_run and official_run.status in ('pending', 'running')) %}
         hx-get="/control/partials/tournament/simulation?event_id={{ monte_carlo_event_id }}"
         hx-trigger="every 2s" hx-swap="outerHTML"
