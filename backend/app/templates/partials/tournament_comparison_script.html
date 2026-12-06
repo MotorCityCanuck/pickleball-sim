@@ -1,0 +1,109 @@
+                const comparison = document.getElementById("tournament-comparison");
+                const comparisonDisclosure = document.getElementById("tournament-comparison-disclosure");
+                const comparisonControls = document.getElementById("tournament-comparison-controls");
+                const comparisonLocked = document.getElementById("tournament-comparison-locked");
+                const comparisonContent = document.getElementById("tournament-comparison-content");
+                const comparisonMessage = document.getElementById("tournament-comparison-message");
+                let comparisonRequest;
+                let loadedComparisonRevision;
+
+                function comparisonRevision() {
+                    return document.getElementById("tournament-simulation-panels")?.dataset.comparisonRevision;
+                }
+
+                function closeComparison() {
+                    comparisonDisclosure.open = false;
+                    comparisonContent.querySelectorAll("details[open]").forEach((detail) => { detail.open = false; });
+                }
+
+                function setComparisonLocked(locked) {
+                    comparisonControls.hidden = locked;
+                    comparisonLocked.hidden = !locked;
+                    if (locked) {
+                        closeComparison();
+                        if (comparisonRequest) {
+                            comparisonRequest.controller.abort();
+                            loadedComparisonRevision = undefined;
+                        }
+                    }
+                }
+
+                function refreshComparisonIfNeeded() {
+                    if (comparisonDisclosure.open && !comparisonControls.hidden
+                        && loadedComparisonRevision !== comparisonRevision()
+                        && comparisonRequest?.revision !== comparisonRevision()) {
+                        loadComparison();
+                    }
+                }
+
+                function hideComparisonTables() {
+                    const tables = comparisonContent.querySelector("[data-comparison-tables]");
+                    if (tables) tables.hidden = true;
+                }
+
+                async function loadComparison({selectionChanged = false} = {}) {
+                    comparisonRequest?.controller.abort();
+                    const controller = new AbortController();
+                    const revision = comparisonRevision();
+                    comparisonRequest = {controller, revision};
+                    const inputs = [...comparisonContent.querySelectorAll('input[name="comparison_run"]')];
+                    const selected = inputs.filter((input) => input.checked);
+                    inputs.forEach((input) => { input.disabled = !input.checked && selected.length >= 3; });
+                    const params = new URLSearchParams({event_id: comparison.dataset.eventId});
+                    selected.forEach((input) => params.append("run_id", input.value));
+                    if (selectionChanged) hideComparisonTables();
+                    comparisonMessage.textContent = "Loading comparison…";
+                    try {
+                        const response = await fetch("/control/partials/tournament/comparison?" + params, {
+                            signal: controller.signal, cache: "no-store",
+                        });
+                        const body = await response.text();
+                        if (controller.signal.aborted || !comparison.isConnected || comparisonControls.hidden) return;
+                        if (!response.ok) {
+                            hideComparisonTables();
+                            comparisonMessage.textContent = response.status === 400
+                                ? body : "Could not load the comparison. Close and reopen it to try again.";
+                            loadedComparisonRevision = undefined;
+                            return;
+                        }
+                        const expanded = new Set([...comparisonContent.querySelectorAll("details[open]")]
+                            .map((detail) => detail.dataset.comparisonDetail));
+                        const focused = comparisonContent.contains(document.activeElement) ? document.activeElement : null;
+                        comparisonContent.innerHTML = body;
+                        if (!selectionChanged && comparisonDisclosure.open) {
+                            comparisonContent.querySelectorAll("[data-comparison-detail]").forEach((detail) => {
+                                detail.open = expanded.has(detail.dataset.comparisonDetail);
+                            });
+                        }
+                        if (focused && comparisonDisclosure.open) {
+                            const next = focused.matches("[data-clear-comparison]")
+                                ? comparisonContent.querySelector('input[name="comparison_run"]')
+                                : [...comparisonContent.querySelectorAll('input[name="comparison_run"]')]
+                                    .find((input) => input.value === focused.value);
+                            next?.focus();
+                        }
+                        loadedComparisonRevision = revision;
+                        comparisonMessage.textContent = "";
+                    } catch (error) {
+                        if (!controller.signal.aborted && comparison.isConnected) {
+                            hideComparisonTables();
+                            comparisonMessage.textContent = "Could not load the comparison. Close and reopen it to try again.";
+                            loadedComparisonRevision = undefined;
+                        }
+                    } finally {
+                        if (comparisonRequest?.controller === controller) comparisonRequest = undefined;
+                    }
+                }
+
+                comparisonDisclosure.addEventListener("toggle", refreshComparisonIfNeeded);
+                comparisonContent.addEventListener("change", (event) => {
+                    if (event.target.matches('input[name="comparison_run"]')) {
+                        loadComparison({selectionChanged: true});
+                    }
+                });
+                comparisonContent.addEventListener("click", (event) => {
+                    if (!event.target.matches("[data-clear-comparison]")) return;
+                    comparisonContent.querySelectorAll('input[name="comparison_run"]:checked')
+                        .forEach((input) => { input.checked = false; });
+                    loadComparison({selectionChanged: true});
+                });

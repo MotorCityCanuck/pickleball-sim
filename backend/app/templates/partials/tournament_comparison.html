@@ -1,0 +1,13 @@
+<section id="tournament-comparison" class="panel-section"
+         data-event-id="{{ tournament_event_summary.event_id if tournament_event_summary else '' }}">
+    <details class="result-disclosure" id="tournament-comparison-disclosure">
+        <summary><h3>Monte Carlo Simulation Comparison</h3></summary>
+        <p id="tournament-comparison-locked" {% if tournament_saved_ready and not tournament_submission_dirty %}hidden{% endif %}>
+            Save and validate tournament submissions before comparing runs.
+        </p>
+        <div id="tournament-comparison-controls" {% if not tournament_saved_ready or tournament_submission_dirty %}hidden{% endif %}>
+            <p id="tournament-comparison-message" role="status" aria-live="polite"></p>
+            <div id="tournament-comparison-content"></div>
+        </div>
+    </details>
+</section>

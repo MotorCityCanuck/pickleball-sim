@@ -1,57 +1,74 @@
 <style>
-    #tournament-results-panel { background:#edf4ff; min-width:0; }
-    #tournament-results-panel .results-stack { display:grid; gap:20px; min-width:0; }
-    #tournament-results-panel .results-stack[hidden] { display:none; }
-    #tournament-results-panel .result-card {
+    :is(#tournament-results-panel, #tournament-comparison) { background:#edf4ff; min-width:0; }
+    :is(#tournament-results-panel, #tournament-comparison) .results-stack { display:grid; gap:20px; min-width:0; }
+    :is(#tournament-results-panel, #tournament-comparison) .results-stack[hidden] { display:none; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-card {
         display:grid; gap:12px; min-width:0; padding:16px;
         background:#fff; border:1px solid #d6d9df; border-radius:8px;
     }
-    #tournament-results-panel .result-division-grid {
+    :is(#tournament-results-panel, #tournament-comparison) .result-division-grid {
         display:grid; gap:12px;
         grid-template-columns:repeat(auto-fit, minmax(min(100%, 220px), 1fr));
     }
-    #tournament-results-panel :is(h4,h5,p) { margin:0; }
-    #tournament-results-panel h4 { color:#1849a9; font-size:18px; }
-    #tournament-results-panel h5 { color:#1d2433; font-size:16px; }
-    #tournament-results-panel .result-champion {
+    :is(#tournament-results-panel, #tournament-comparison) :is(h4,h5,p) { margin:0; }
+    :is(#tournament-results-panel, #tournament-comparison) h4 { color:#1849a9; font-size:18px; }
+    :is(#tournament-results-panel, #tournament-comparison) h5 { color:#1d2433; font-size:16px; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-champion {
         border-left:3px solid #1857c2; background:#edf4ff;
         padding:8px 12px; color:#1849a9; overflow-wrap:anywhere;
     }
-    #tournament-results-panel .result-places { display:flex; flex-wrap:wrap; gap:8px 16px; }
-    #tournament-results-panel details > summary {
+    :is(#tournament-results-panel, #tournament-comparison) .result-places { display:flex; flex-wrap:wrap; gap:8px 16px; }
+    :is(#tournament-results-panel, #tournament-comparison) details > summary {
         cursor:pointer; color:#1849a9; font-weight:600; overflow-wrap:anywhere;
     }
-    #tournament-results-panel details[open] > summary { margin-bottom:12px; }
-    #tournament-results-panel .result-scroll { overflow-x:auto; min-width:0; }
-    #tournament-results-panel .result-scroll:focus-visible { outline:2px solid #1857c2; outline-offset:-2px; }
-    #tournament-results-panel .result-table {
+    :is(#tournament-results-panel, #tournament-comparison) details[open] > summary { margin-bottom:12px; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-disclosure:not([open]) > :not(summary) { display:none !important; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-disclosure > summary {
+        display:flex; align-items:center; gap:10px; list-style:none;
+    }
+    :is(#tournament-results-panel, #tournament-comparison) .result-disclosure > summary::-webkit-details-marker { display:none; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-disclosure > summary::before {
+        content:""; width:7px; height:7px; flex:none; margin:0 4px;
+        border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(-45deg);
+    }
+    :is(#tournament-results-panel, #tournament-comparison) .result-disclosure[open] > summary::before { transform:rotate(45deg); }
+    :is(#tournament-results-panel, #tournament-comparison) .result-disclosure > summary:focus-visible {
+        outline:2px solid #1857c2; outline-offset:4px;
+    }
+    :is(#tournament-results-panel, #tournament-comparison) .result-disclosure > summary :is(h3,h5) { margin:0; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-scroll { overflow-x:auto; min-width:0; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-scroll:focus-visible { outline:2px solid #1857c2; outline-offset:-2px; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-table {
         width:100%; border-collapse:collapse; font-size:14px; line-height:1.4;
     }
-    #tournament-results-panel .result-table :is(th,td) {
+    :is(#tournament-results-panel, #tournament-comparison) .result-table :is(th,td) {
         padding:9px 12px; text-align:center; vertical-align:middle;
         border-bottom:1px solid #d6d9df;
     }
-    #tournament-results-panel .result-table thead { background:#dce9fb; color:#1d2433; }
-    #tournament-results-panel .result-table td { white-space:nowrap; }
-    #tournament-results-panel .result-table .result-text {
+    :is(#tournament-results-panel, #tournament-comparison) .result-table thead { background:#dce9fb; color:#1d2433; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-table td { white-space:nowrap; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-table .result-text {
         text-align:left; white-space:normal; overflow-wrap:anywhere;
     }
-    #tournament-results-panel .result-table .result-name { min-width:10rem; max-width:18rem; }
-    #tournament-results-panel .result-table tbody > tr:nth-child(even) { background:#f5f8fc; }
-    #tournament-results-panel .result-table tbody > tr.result-winner { background:#eaf2ff; }
-    #tournament-results-panel .result-matches { border-collapse:separate; border-spacing:0; }
-    #tournament-results-panel .result-table.result-matches tbody > tr { background:#fff; }
-    #tournament-results-panel .result-table.result-matches tbody > tr.result-winner { background:#eaf2ff; }
-    #tournament-results-panel .result-matches .result-match-block :is(th,td) { border-bottom:0; }
-    #tournament-results-panel .result-matches .result-match-block tr:first-child > * { border-top:2px solid #bcc8d9; }
-    #tournament-results-panel .result-matches .result-match-block tr:last-child > *,
-    #tournament-results-panel .result-matches .result-match-block th[scope="rowgroup"] { border-bottom:2px solid #bcc8d9; }
-    #tournament-results-panel .result-matches .result-match-block th[scope="rowgroup"] {
+    :is(#tournament-results-panel, #tournament-comparison) .result-table .result-name { min-width:10rem; max-width:18rem; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-table tbody > tr:nth-child(even) { background:#f5f8fc; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-table tbody > tr.result-winner { background:#eaf2ff; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches { border-collapse:separate; border-spacing:0; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-table.result-matches tbody > tr { background:#fff; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-table.result-matches tbody > tr.result-winner { background:#eaf2ff; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches .result-match-block :is(th,td) { border-bottom:0; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches .result-match-block tr:first-child > * { border-top:2px solid #bcc8d9; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches .result-match-block tr:last-child > *,
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches .result-match-block th[scope="rowgroup"] { border-bottom:2px solid #bcc8d9; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches .result-match-block th[scope="rowgroup"] {
         background:#fff; border-left:2px solid #bcc8d9; vertical-align:middle;
     }
-    #tournament-results-panel .result-matches .result-match-block tr > :last-child { border-right:2px solid #bcc8d9; }
-    #tournament-results-panel .result-matches .result-match-gap td {
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches .result-match-block tr > :last-child { border-right:2px solid #bcc8d9; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-matches .result-match-gap td {
         height:6px; padding:0; border:0; background:#fff;
     }
-    #tournament-results-panel .result-winner-label { color:#1849a9; font-weight:700; }
+    :is(#tournament-results-panel, #tournament-comparison) .result-winner-label { color:#1849a9; font-weight:700; }
+    #tournament-comparison fieldset { margin:12px 0; padding:12px; border:1px solid #d6d9df; border-radius:8px; }
+    #tournament-comparison .comparison-run-option { display:block; padding:4px 0; }
+    #tournament-comparison .comparison-selection { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:12px 0; }
 </style>

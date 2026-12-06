@@ -1,0 +1,82 @@
+{% macro column_heading(run) %}
+    {{ run.iteration_count }} iterations<br>Seed {{ run.seed if run.seed is not none else 'Unavailable' }} · Run {{ run.simulation_run_id }}
+{% endmacro %}
+{% macro value(cell) %}{{ cell if cell is not none else 'Unavailable' }}{% endmacro %}
+{% if options %}
+    <fieldset>
+        <legend>Select up to three completed runs</legend>
+        {% for run in options %}
+            <label class="comparison-run-option">
+                <input type="checkbox" name="comparison_run" value="{{ run.id }}"
+                       {% if run.id in selected_ids %}checked{% elif selected_ids | length == 3 %}disabled{% endif %}>
+                {{ run.iteration_count }} iterations · Seed {{ value(run.seed) }} · Run {{ run.id }} ·
+                <time datetime="{{ run.completed_at.isoformat() }}Z">{{ run.completed_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</time>
+            </label>
+        {% endfor %}
+    </fieldset>
+    <div class="comparison-selection">
+        <span role="status">{{ selected_ids | length }} of 3 runs selected</span>
+        <button type="button" data-clear-comparison {% if not selected_ids %}disabled{% endif %}>Clear Selection</button>
+    </div>
+    {% if options | length < 2 %}
+        <p>At least two eligible runs are needed for a comparison.</p>
+    {% elif runs | length < 2 %}
+        <p>Select at least two runs to compare their results.</p>
+    {% endif %}
+{% else %}
+    <p>No eligible completed Monte Carlo runs for this saved event.</p>
+{% endif %}
+{% if runs | length >= 2 %}
+    <div class="results-stack" data-comparison-tables>
+        {% if different_seeds %}<p>The selected runs use different random seeds.</p>{% endif %}
+        {% for key, title in [('championship', 'Consulting Group Championship Probabilities'), ('points', 'Consulting Group Expected Points')] %}
+            {% set metric_index = loop.index0 %}
+            <details class="result-card result-disclosure" data-comparison-detail="{{ key }}">
+                <summary><h5>{{ title }}</h5></summary>
+                <div class="result-scroll" tabindex="0" role="region" aria-label="{{ title }}">
+                    <table class="result-table">
+                        <thead><tr>
+                            <th scope="col" class="result-text">Consulting group</th>
+                            {% for run in runs %}<th scope="col">{{ column_heading(run) }}</th>{% endfor %}
+                        </tr></thead>
+                        <tbody>
+                            {% for name, cells in groups %}
+                                <tr>
+                                    <th scope="row" class="result-text">{{ name }}</th>
+                                    {% for cell in cells %}<td>{{ value(cell[metric_index]) }}</td>{% endfor %}
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </details>
+        {% endfor %}
+        <details class="result-card result-disclosure" data-comparison-detail="teams">
+            <summary><h5>Team Championship and Medal Probabilities</h5></summary>
+            <div class="results-stack">
+                {% for key, title in [('mens_doubles', 'Men’s doubles'), ('womens_doubles', 'Women’s doubles'), ('mixed_doubles', 'Mixed doubles')] %}
+                    {% set division_teams = teams | selectattr('0', 'equalto', key) | list %}
+                    {% if division_teams %}
+                        <h5>{{ title }}</h5>
+                        <div class="result-scroll" tabindex="0" role="region" aria-label="{{ title }} probabilities">
+                            <table class="result-table">
+                                <thead><tr>
+                                    <th scope="col" class="result-text">Team</th><th scope="col">Country</th>
+                                    {% for run in runs %}<th scope="col">{{ column_heading(run) }}<br>Championship / Medal</th>{% endfor %}
+                                </tr></thead>
+                                <tbody>
+                                    {% for division, country, team_id, cells in division_teams %}
+                                        <tr>
+                                            <th scope="row" class="result-text">Team {{ team_id }}</th><td>{{ country }}</td>
+                                            {% for championship, medal in cells %}<td>{{ value(championship) }} / {{ value(medal) }}</td>{% endfor %}
+                                        </tr>
+                                    {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                    {% endif %}
+                {% endfor %}
+            </div>
+        </details>
+    </div>
+{% endif %}

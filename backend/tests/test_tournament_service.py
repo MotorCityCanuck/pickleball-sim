@@ -451,7 +451,7 @@ def test_official_launch_form_shows_status_and_independent_results(session):
     panels = tournament_routes.get_templates().get_template("partials/tournament_simulation_panels.html")
     rendered = panels.render(context)
     assert 'data-results-mode="official" hidden' in rendered
-    assert "Official division champions" in rendered
+    assert '<summary><h5>Division standings</h5></summary>' in rendered
     assert "Overall consulting group standings" in rendered
     assert "Group 1" in rendered and "Group 2" in rendered
     assert rendered.count("Showing the last completed run below.") == 2
@@ -495,7 +495,7 @@ def test_results_render_all_twelve_teams_six_groups_and_match_blocks(session):
     markup = template.render(context)
     monte, official = markup.split('data-results-mode="official"', 1)
     official_standings = official.split("<summary>Match results", 1)[0].split('aria-label="Men’s doubles standings"', 1)[1]
-    official_leaderboard = official.split("Overall consulting group standings", 2)[2].split("</table>", 1)[0]
+    official_leaderboard = official.split('aria-label="Overall consulting group standings"', 1)[1].split("</table>", 1)[0]
     monte_standings = monte.split('aria-label="Championship and medal probabilities"', 1)[1].split("</table>", 1)[0]
     monte_leaderboard = monte.split('aria-label="Consulting group leaderboard"', 1)[1].split("</table>", 1)[0]
     for submission in submissions:
@@ -522,7 +522,11 @@ def test_results_render_all_twelve_teams_six_groups_and_match_blocks(session):
                 (str(game["game_number"]), str(game[score_key])) for game in persisted["games"]
             ]
     assert official.count('<tbody class="result-match-gap"') == 65
-    assert re.findall(r"<details[^>]*>", official) == ["<details>"] * 7
+    disclosures = re.findall(r'<details[^>]*data-result-disclosure="([^"]+)"[^>]*>', official)
+    assert disclosures == [
+        "official-leaderboard", *(f"official-group-{i}" for i in range(1, 7)),
+        "official-divisions", "official-matches-mens_doubles",
+    ]
 
 
 def _shared_division_results_fixture(session, monkeypatch):
