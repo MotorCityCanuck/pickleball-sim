@@ -391,12 +391,30 @@
                     initialSimulationBadge.dataset.tournamentEventLabel = initialSimulationBadge.textContent;
                 }
                 let resultsSelection;
+                document.body.addEventListener("htmx:beforeRequest", (event) => {
+                    if (!form.isConnected || !event.target.matches?.(
+                        "#tournament-monte-carlo-form, #tournament-official-panel form",
+                    )) {
+                        return;
+                    }
+                    document.querySelectorAll("#tournament-results-panel details[open]")
+                        .forEach((detail) => { detail.open = false; });
+                });
                 document.body.addEventListener("htmx:beforeSwap", (event) => {
                     if (!form.isConnected || event.detail.target?.id !== "tournament-simulation-panels") {
                         return;
                     }
                     const mode = document.getElementById("tournament-results-mode");
-                    resultsSelection = mode && {value: mode.value, latest: mode.dataset.latestResultId};
+                    const panel = document.getElementById("tournament-results-panel");
+                    resultsSelection = mode && {
+                        value: mode.value,
+                        latest: mode.dataset.latestResultId,
+                        eventId: panel.dataset.resultEventId,
+                        expanded: new Set(Array.from(
+                            panel.querySelectorAll("details[data-result-disclosure][open]"),
+                            (detail) => detail.dataset.resultDisclosure,
+                        )),
+                    };
                 });
                 form.addEventListener("htmx:beforeRequest", (event) => {
                     if (event.target !== form) {
@@ -432,9 +450,14 @@
                     }
                     if (event.target.id === "tournament-simulation-panels") {
                         const mode = document.getElementById("tournament-results-mode");
-                        if (mode && resultsSelection?.latest === mode.dataset.latestResultId) {
+                        const panel = document.getElementById("tournament-results-panel");
+                        if (mode && resultsSelection?.latest === mode.dataset.latestResultId
+                            && resultsSelection.eventId === panel.dataset.resultEventId) {
                             mode.value = resultsSelection.value;
                             mode.dispatchEvent(new Event("change"));
+                            panel.querySelectorAll("details[data-result-disclosure]").forEach((detail) => {
+                                detail.open = resultsSelection.expanded.has(detail.dataset.resultDisclosure);
+                            });
                         }
                         resultsSelection = null;
                     }

@@ -13,37 +13,43 @@
 {% endmacro %}
 {% set division_labels = {'mens_doubles': 'Men’s doubles', 'womens_doubles': 'Women’s doubles', 'mixed_doubles': 'Mixed doubles'} %}
 <section id="tournament-results-panel" class="panel-section"
+         data-result-event-id="{{ tournament_event_summary.event_id if tournament_event_summary else '' }}"
          data-tournament-results-stale="{{ 'true' if results_stale else 'false' }}"
          style="display:grid; gap:14px; border:1px solid {{ '#f1b2ad' if results_stale else 'transparent' }};">
     {% include "partials/tournament_results_styles.html" %}
-    <h3 style="margin:0;">Tournament results</h3>
-    <p id="tournament-results-stale-message" style="display:{{ 'block' if results_stale else 'none' }}; color:#8f1d18;">
-        Results are stale for these edits. Validate and save before running again.
-    </p>
-    <div id="tournament-results-content" style="display:{{ 'none' if results_stale else 'grid' }}; gap:14px;">
-        <label>
-            Results mode
-            <select id="tournament-results-mode"
-                data-latest-result-id="{{ tournament_latest_result_id }}"
-                onchange="this.closest('section').querySelectorAll('[data-results-mode]').forEach(panel => { panel.hidden = panel.dataset.resultsMode !== this.value; });">
-                <option value="monte_carlo" {% if tournament_results_mode == 'monte_carlo' %}selected{% endif %}>Monte Carlo Simulation</option>
-                <option value="official" {% if tournament_results_mode == 'official' %}selected{% endif %}>Official Tournament</option>
-            </select>
-        </label>
-        <div class="results-stack" data-results-mode="monte_carlo" {% if tournament_results_mode != 'monte_carlo' %}hidden{% endif %}>
-            <h4>Monte Carlo simulation estimates</h4>
-            {{ result_status(monte, tournament_results_summary, 'monte_carlo') }}
-            {% if tournament_results_summary %}
-                <p>Run {{ tournament_results_summary.simulation_run_id }} · Succeeded · {{ tournament_results_summary.iteration_count }} iterations · Seed {{ tournament_results_summary.seed }}</p>
-                {% include "partials/tournament_monte_carlo_results.html" %}
-            {% endif %}
+    <details class="result-disclosure" data-result-disclosure="results">
+        <summary><h3>Tournament results</h3></summary>
+        <p id="tournament-results-stale-message" style="display:{{ 'block' if results_stale else 'none' }}; color:#8f1d18;">
+            Results are stale for these edits. Validate and save before running again.
+        </p>
+        <div id="tournament-results-content" style="display:{{ 'none' if results_stale else 'grid' }}; gap:14px;">
+            <label>
+                Results mode
+                <select id="tournament-results-mode"
+                    data-latest-result-id="{{ tournament_latest_result_id }}"
+                    onchange="this.closest('section').querySelectorAll('[data-results-mode]').forEach(panel => {
+                        panel.hidden = panel.dataset.resultsMode !== this.value;
+                        if (!panel.hidden) panel.querySelectorAll('details[open]').forEach(detail => { detail.open = false; });
+                    });">
+                    <option value="monte_carlo" {% if tournament_results_mode == 'monte_carlo' %}selected{% endif %}>Monte Carlo Simulation</option>
+                    <option value="official" {% if tournament_results_mode == 'official' %}selected{% endif %}>Official Tournament</option>
+                </select>
+            </label>
+            <div class="results-stack" data-results-mode="monte_carlo" {% if tournament_results_mode != 'monte_carlo' %}hidden{% endif %}>
+                <h4>Monte Carlo simulation estimates</h4>
+                {{ result_status(monte, tournament_results_summary, 'monte_carlo') }}
+                {% if tournament_results_summary %}
+                    <p>Run {{ tournament_results_summary.simulation_run_id }} · Succeeded · {{ tournament_results_summary.iteration_count }} iterations · Seed {{ tournament_results_summary.seed }}</p>
+                    {% include "partials/tournament_monte_carlo_results.html" %}
+                {% endif %}
+            </div>
+            <div class="results-stack" data-results-mode="official" {% if tournament_results_mode != 'official' %}hidden{% endif %}>
+                <h4>Official tournament outcomes</h4>
+                {{ result_status(official_run, tournament_official_results, 'official') }}
+                {% if tournament_official_results %}
+                    {% include "partials/tournament_official_results.html" %}
+                {% endif %}
+            </div>
         </div>
-        <div class="results-stack" data-results-mode="official" {% if tournament_results_mode != 'official' %}hidden{% endif %}>
-            <h4>Official tournament outcomes</h4>
-            {{ result_status(official_run, tournament_official_results, 'official') }}
-            {% if tournament_official_results %}
-                {% include "partials/tournament_official_results.html" %}
-            {% endif %}
-        </div>
-    </div>
+    </details>
 </section>

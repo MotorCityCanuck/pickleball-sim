@@ -1240,7 +1240,7 @@ def test_control_panel_shell_renders_tabs_and_initial_content(session_factory):
 def test_control_panel_static_mount_resolves_the_pinned_htmx_asset():
     app = create_app()
     asset = "vendor/htmx/htmx-2.0.4.min.js"
-    mount = next(route for route in app.routes if route.name == "static")
+    mount = next(route for route in app.routes if getattr(route, "name", None) == "static")
 
     assert app.url_path_for("static", path=asset) == f"/static/{asset}"
     path, metadata = mount.app.lookup_path(asset)
@@ -1603,7 +1603,7 @@ def test_tournament_partial_renders_monte_carlo_controls_for_saved_event(session
     assert leaderboard.index("Group 1") < leaderboard.index("Group 2")
     assert re.search(r"Group 1</th>\s*<td>[^<]*</td>\s*<td>31\.250</td>\s*<td>1\.400</td>", leaderboard)
     assert "Consulting group scoring details" in results
-    assert "Group 1 · Expected score 31.250 · Avg. rank 1.400" in results
+    assert "<summary>Group 1 scoring details</summary>" in results
 
 
 def test_tournament_running_monte_carlo_polling_is_pinned_to_event(session_factory):
@@ -1651,6 +1651,60 @@ def test_tournament_running_monte_carlo_polling_is_pinned_to_event(session_facto
     body = response.body.decode()
     assert response.status_code == 200
     assert 'hx-get="/control/partials/tournament/simulation?event_id=301"' in body
+    controls, results = body.split('data-result-disclosure="results">', 1)
+    assert "Tournament simulation running." in controls
+    assert "<summary><h3>Tournament results</h3></summary>" in results
+
+
+def test_tournament_results_disclosures_render_closed_on_page_and_poll(session_factory, monkeypatch):
+    _seed_tournament_event_state(session_factory)
+    monkeypatch.setattr(
+        routes_module, "official_results",
+        lambda *args, **kwargs: {
+            "simulation_run_id": 304, "run_type": "official",
+            "completed_at": "2026-01-02", "seed": 98765,
+            "group_results": [{"group_name": "Private winner", "official_score": 62, "contributions": []}],
+            "division_results": [{"slot_division": "mens_doubles", "matches": []}],
+        },
+    )
+    routes = _route_map(create_app())
+    page = "/control/partials/tournament"
+    poll = "/control/partials/tournament/simulation"
+    with session_factory() as session:
+        before = session.execute(text(
+            "SELECT (SELECT count(*) FROM tournament_events), "
+            "(SELECT count(*) FROM tournament_simulation_runs), "
+            "(SELECT count(*) FROM job_status)"
+        )).one()
+        for path in (page, poll, page):
+            kwargs = {"event_id": 301} if path == poll else {}
+            body = routes[path](
+                request=_request(path), session=session, queries=ControlPanelQueries(), **kwargs,
+            ).body.decode()
+            outer = re.search(r'<details[^>]+data-result-disclosure="results"[^>]*>', body)
+            assert outer and " open" not in outer.group()
+            assert "Private winner" not in body[:outer.start()]
+            results = body[outer.end():]
+            assert results.lstrip().startswith("<summary><h3>Tournament results</h3></summary>")
+            for key, title in (
+                ("monte-probabilities", "Championship and medal probabilities"),
+                ("monte-leaderboard", "Consulting group leaderboard"),
+                ("official-leaderboard", "Consulting group leaderboard"),
+                ("official-divisions", "Division standings"),
+            ):
+                section = re.search(
+                    rf'<details[^>]+data-result-disclosure="{key}"[^>]*>\s*<summary><h5>{title}</h5></summary>',
+                    results,
+                )
+                assert section and " open" not in section.group()
+            assert "Private winner" in results
+            assert "Match results (0)" in results
+        after = session.execute(text(
+            "SELECT (SELECT count(*) FROM tournament_events), "
+            "(SELECT count(*) FROM tournament_simulation_runs), "
+            "(SELECT count(*) FROM job_status)"
+        )).one()
+        assert before == after
 
 
 def test_tournament_team_field_validation_shows_error_for_invalid_team_id(session_factory):

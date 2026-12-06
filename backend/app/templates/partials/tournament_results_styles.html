@@ -22,6 +22,20 @@
         cursor:pointer; color:#1849a9; font-weight:600; overflow-wrap:anywhere;
     }
     #tournament-results-panel details[open] > summary { margin-bottom:12px; }
+    #tournament-results-panel .result-disclosure:not([open]) > :not(summary) { display:none !important; }
+    #tournament-results-panel .result-disclosure > summary {
+        display:flex; align-items:center; gap:10px; list-style:none;
+    }
+    #tournament-results-panel .result-disclosure > summary::-webkit-details-marker { display:none; }
+    #tournament-results-panel .result-disclosure > summary::before {
+        content:""; width:7px; height:7px; flex:none; margin:0 4px;
+        border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(-45deg);
+    }
+    #tournament-results-panel .result-disclosure[open] > summary::before { transform:rotate(45deg); }
+    #tournament-results-panel .result-disclosure > summary:focus-visible {
+        outline:2px solid #1857c2; outline-offset:4px;
+    }
+    #tournament-results-panel .result-disclosure > summary :is(h3,h5) { margin:0; }
     #tournament-results-panel .result-scroll { overflow-x:auto; min-width:0; }
     #tournament-results-panel .result-scroll:focus-visible { outline:2px solid #1857c2; outline-offset:-2px; }
     #tournament-results-panel .result-table {
